@@ -1,0 +1,74 @@
+package config
+
+import (
+	"os"
+	"strconv"
+)
+
+// SchedulerConfig holds configuration settings for the scheduler service.
+type SchedulerConfig struct {
+	GRPCPort     int
+	KafkaBrokers string
+	DatabaseURL  string
+	LogLevel     string
+	LogFormat    string
+}
+
+// WorkerConfig holds configuration settings for the worker service.
+type WorkerConfig struct {
+	WorkerID        string
+	SchedulerTarget string
+	KafkaBrokers    string
+	Capabilities    string
+	Concurrency     int
+	LogLevel        string
+	LogFormat       string
+}
+
+// LoadSchedulerConfig loads scheduler configuration from environment variables with defaults.
+func LoadSchedulerConfig() *SchedulerConfig {
+	return &SchedulerConfig{
+		GRPCPort:     getEnvAsInt("SCHEDULER_GRPC_PORT", 50051),
+		KafkaBrokers: getEnv("KAFKA_BROKERS", "localhost:9092"),
+		DatabaseURL:  getEnv("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/scheduler?sslmode=disable"),
+		LogLevel:     getEnv("LOG_LEVEL", "info"),
+		LogFormat:    getEnv("LOG_FORMAT", "text"),
+	}
+}
+
+// LoadWorkerConfig loads worker configuration from environment variables with defaults.
+func LoadWorkerConfig() *WorkerConfig {
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		hostname = "worker-default"
+	}
+
+	return &WorkerConfig{
+		WorkerID:        getEnv("WORKER_ID", hostname),
+		SchedulerTarget: getEnv("SCHEDULER_TARGET", "localhost:50051"),
+		KafkaBrokers:    getEnv("KAFKA_BROKERS", "localhost:9092"),
+		Capabilities:    getEnv("WORKER_CAPABILITIES", "video_processing"),
+		Concurrency:     getEnvAsInt("WORKER_CONCURRENCY", 2),
+		LogLevel:        getEnv("LOG_LEVEL", "info"),
+		LogFormat:       getEnv("LOG_FORMAT", "text"),
+	}
+}
+
+func getEnv(key, defaultVal string) string {
+	if val, ok := os.LookupEnv(key); ok && val != "" {
+		return val
+	}
+	return defaultVal
+}
+
+func getEnvAsInt(key string, defaultVal int) int {
+	valStr := getEnv(key, "")
+	if valStr == "" {
+		return defaultVal
+	}
+	val, err := strconv.Atoi(valStr)
+	if err != nil {
+		return defaultVal
+	}
+	return val
+}

@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package scheduler.v1;
+
+option go_package = "github.com/swagathprakash/distributed-job-scheduler/proto/gen/v1;schedulerv1";
+
+service WorkerRegistry {
+  rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
+}
+
+message RegisterWorkerRequest {
+  string worker_id = 1;
+  string hostname = 2;
+  repeated string capabilities = 3;
+  int32 concurrency = 4;
+  string version = 5;
+  map<string, string> metadata = 6;
+}
+
+message RegisterWorkerResponse {
+  bool success = 1;
+  string message = 2;
+}

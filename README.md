@@ -1,1 +1,17 @@
-# distributed-job-scheduler
+# Distributed Job Scheduler
+
+A simple, learning-first distributed job scheduler written in Go.
+
+## Architecture Overview
+
+- **Kafka**: Asynchronous communication backbone for job submissions (`job-submissions`), job assignments (`jobs.<job_type>`), and job outcomes (`job-results`). Ran in KRaft mode.
+- **PostgreSQL**: Authoritative state store for jobs, workers, and capability mappings (using `database/sql` and `pgx` driver).
+- **gRPC**: Synchronous unary control-plane for worker registration.
+
+## Project Layout
+
+- `cmd/scheduler`: Scheduler entrypoint.
+- `cmd/worker`: Mock worker entrypoint.
+- `internal/config`: Environment and application configuration handling.
+- `internal/logger`: Structured logging interface wrapping `log/slog`.
+- `proto/`: Protocol Buffer definitions for gRPC communication.
