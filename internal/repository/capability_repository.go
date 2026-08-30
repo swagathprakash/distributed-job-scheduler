@@ -9,18 +9,23 @@ import (
 )
 
 // CapabilityRepository handles database operations for worker capabilities.
-type CapabilityRepository struct {
-	db *db.DB
+type CapabilityRepository interface {
+	SetWorkerCapabilities(ctx context.Context, tx *sql.Tx, workerID string, capabilities []string) error
+}
+
+// capabilityRepository implements CapabilityRepository.
+type capabilityRepository struct {
+	db db.DB
 }
 
 // NewCapabilityRepository creates a new CapabilityRepository instance.
-func NewCapabilityRepository(d *db.DB) *CapabilityRepository {
-	return &CapabilityRepository{db: d}
+func NewCapabilityRepository(d db.DB) CapabilityRepository {
+	return &capabilityRepository{db: d}
 }
 
 // SetWorkerCapabilities replaces all capabilities for a given worker.
 // It deletes previous capabilities and inserts the new ones within the given transaction (or creates one if tx is nil).
-func (r *CapabilityRepository) SetWorkerCapabilities(ctx context.Context, tx *sql.Tx, workerID string, capabilities []string) error {
+func (r *capabilityRepository) SetWorkerCapabilities(ctx context.Context, tx *sql.Tx, workerID string, capabilities []string) error {
 	execFn := func(activeTx *sql.Tx) error {
 		// Delete existing capabilities for the worker
 		deleteQuery := `DELETE FROM worker_capabilities WHERE worker_id = $1`

@@ -7,16 +7,6 @@ import (
 	"strings"
 )
 
-// Level defines log levels.
-type Level = slog.Level
-
-const (
-	LevelDebug = slog.LevelDebug
-	LevelInfo  = slog.LevelInfo
-	LevelWarn  = slog.LevelWarn
-	LevelError = slog.LevelError
-)
-
 // Logger defines the interface for structured logging across the project.
 type Logger interface {
 	Debug(msg string, args ...any)

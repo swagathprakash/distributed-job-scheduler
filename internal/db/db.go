@@ -26,22 +26,30 @@ type Config struct {
 	ConnMaxIdleTime time.Duration
 }
 
-// DB wraps *sql.DB and provides convenience methods.
-type DB struct {
+// DB defines the interface for database operations.
+type DB interface {
+	DBExecutor
+	GetExecutor(tx *sql.Tx) DBExecutor
+	Ping(ctx context.Context) error
+	ExecTx(ctx context.Context, fn func(tx *sql.Tx) error) error
+	Close() error
+}
+
+// db wraps *sql.DB and implements the DB interface.
+type db struct {
 	*sql.DB
 }
 
 // GetExecutor returns the tx if non-nil; otherwise it returns db.
-func (db *DB) GetExecutor(tx *sql.Tx) DBExecutor {
+func (d *db) GetExecutor(tx *sql.Tx) DBExecutor {
 	if tx != nil {
 		return tx
 	}
-	return db
+	return d
 }
 
-
 // Open initializes and validates a new connection pool to PostgreSQL.
-func Open(cfg Config) (*DB, error) {
+func Open(cfg Config) (DB, error) {
 	sqlDB, err := sql.Open("pgx", cfg.URL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database connection: %w", err)
@@ -79,18 +87,18 @@ func Open(cfg Config) (*DB, error) {
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 
-	return &DB{DB: sqlDB}, nil
+	return &db{DB: sqlDB}, nil
 }
 
 // Ping checks whether database connection is alive.
-func (db *DB) Ping(ctx context.Context) error {
-	return db.PingContext(ctx)
+func (d *db) Ping(ctx context.Context) error {
+	return d.PingContext(ctx)
 }
 
 // ExecTx executes the given function within a database transaction.
 // If fn returns an error, the transaction is rolled back; otherwise, it is committed.
-func (db *DB) ExecTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	tx, err := db.BeginTx(ctx, nil)
+func (d *db) ExecTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}

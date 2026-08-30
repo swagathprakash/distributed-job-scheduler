@@ -10,17 +10,22 @@ import (
 )
 
 // JobRepository handles database operations for jobs.
-type JobRepository struct {
-	db *db.DB
+type JobRepository interface {
+	ListJobs(ctx context.Context, jobID *string) ([]models.Job, error)
+}
+
+// jobRepository implements JobRepository.
+type jobRepository struct {
+	db db.DB
 }
 
 // NewJobRepository creates a new JobRepository instance.
-func NewJobRepository(d *db.DB) *JobRepository {
-	return &JobRepository{db: d}
+func NewJobRepository(d db.DB) JobRepository {
+	return &jobRepository{db: d}
 }
 
 // ListJobs retrieves jobs from the database, optionally filtering by jobID.
-func (r *JobRepository) ListJobs(ctx context.Context, jobID *string) ([]models.Job, error) {
+func (r *jobRepository) ListJobs(ctx context.Context, jobID *string) ([]models.Job, error) {
 	query := `
 		SELECT job_id, job_type, payload, status, worker_id, attempt, created_at, updated_at
 		FROM jobs

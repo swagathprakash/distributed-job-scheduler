@@ -11,17 +11,22 @@ import (
 )
 
 // WorkerRepository handles database operations for workers.
-type WorkerRepository struct {
-	db *db.DB
+type WorkerRepository interface {
+	UpsertWorker(ctx context.Context, tx *sql.Tx, worker models.Worker) error
+}
+
+// workerRepository implements WorkerRepository.
+type workerRepository struct {
+	db db.DB
 }
 
 // NewWorkerRepository creates a new WorkerRepository instance.
-func NewWorkerRepository(d *db.DB) *WorkerRepository {
-	return &WorkerRepository{db: d}
+func NewWorkerRepository(d db.DB) WorkerRepository {
+	return &workerRepository{db: d}
 }
 
 // UpsertWorker inserts or updates a worker record. Supports execution within a transaction if tx is provided.
-func (r *WorkerRepository) UpsertWorker(ctx context.Context, tx *sql.Tx, worker models.Worker) error {
+func (r *workerRepository) UpsertWorker(ctx context.Context, tx *sql.Tx, worker models.Worker) error {
 	query := `
 		INSERT INTO workers (worker_id, hostname, version, concurrency, status, metadata, registered_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
