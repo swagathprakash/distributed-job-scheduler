@@ -1,0 +1,63 @@
+package repository
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+
+	"github.com/swagathprakash/distributed-job-scheduler/internal/db"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/models"
+)
+
+// WorkerRepository handles database operations for workers.
+type WorkerRepository struct {
+	db *db.DB
+}
+
+// NewWorkerRepository creates a new WorkerRepository instance.
+func NewWorkerRepository(d *db.DB) *WorkerRepository {
+	return &WorkerRepository{db: d}
+}
+
+// UpsertWorker inserts or updates a worker record. Supports execution within a transaction if tx is provided.
+func (r *WorkerRepository) UpsertWorker(ctx context.Context, tx *sql.Tx, worker models.Worker) error {
+	query := `
+		INSERT INTO workers (worker_id, hostname, version, concurrency, status, metadata, registered_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (worker_id) DO UPDATE SET
+			hostname = EXCLUDED.hostname,
+			version = EXCLUDED.version,
+			concurrency = EXCLUDED.concurrency,
+			status = EXCLUDED.status,
+			metadata = EXCLUDED.metadata,
+			updated_at = EXCLUDED.updated_at
+	`
+
+	now := time.Now().UTC()
+	registeredAt := worker.RegisteredAt
+	if registeredAt.IsZero() {
+		registeredAt = now
+	}
+	updatedAt := worker.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = now
+	}
+
+	exec := r.db.GetExecutor(tx)
+	_, err := exec.ExecContext(ctx, query,
+		worker.WorkerID,
+		worker.Hostname,
+		worker.Version,
+		worker.Concurrency,
+		worker.Status,
+		worker.Metadata,
+		registeredAt,
+		updatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to upsert worker: %w", err)
+	}
+
+	return nil
+}
