@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/swagathprakash/distributed-job-scheduler/internal/config"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/kafka"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
 )
 
@@ -23,6 +24,20 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Ensure system topics exist
+	topics := []string{cfg.JobSubmissionTopic, cfg.JobResultTopic}
+	topicInitCtx, cancelTopicInit := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelTopicInit()
+
+	if err := kafka.EnsureTopics(topicInitCtx, cfg.KafkaBrokers, topics, kafka.TopicConfig{
+		NumPartitions:     1,
+		ReplicationFactor: 1,
+	}); err != nil {
+		log.Warn("Failed to ensure Kafka topics at startup (Kafka might still be starting)", "error", err)
+	} else {
+		log.Info("Ensured required Kafka topics exist", "topics", topics)
+	}
 
 	<-ctx.Done()
 	log.Info("Shutdown signal received, shutting down scheduler gracefully...")

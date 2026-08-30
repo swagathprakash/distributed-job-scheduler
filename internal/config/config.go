@@ -7,32 +7,37 @@ import (
 
 // SchedulerConfig holds configuration settings for the scheduler service.
 type SchedulerConfig struct {
-	GRPCPort     int
-	KafkaBrokers string
-	DatabaseURL  string
-	LogLevel     string
-	LogFormat    string
+	GRPCPort           int
+	KafkaBrokers       string
+	JobSubmissionTopic string
+	JobResultTopic     string
+	DatabaseURL        string
+	LogLevel           string
+	LogFormat          string
 }
 
 // WorkerConfig holds configuration settings for the worker service.
 type WorkerConfig struct {
-	WorkerID        string
-	SchedulerTarget string
-	KafkaBrokers    string
-	Capabilities    string
-	Concurrency     int
-	LogLevel        string
-	LogFormat       string
+	WorkerID           string
+	SchedulerTarget    string
+	KafkaBrokers       string
+	JobResultTopic     string
+	Capabilities       string
+	Concurrency        int
+	LogLevel           string
+	LogFormat          string
 }
 
 // LoadSchedulerConfig loads scheduler configuration from environment variables with defaults.
 func LoadSchedulerConfig() *SchedulerConfig {
 	return &SchedulerConfig{
-		GRPCPort:     getEnvAsInt("SCHEDULER_GRPC_PORT", 50051),
-		KafkaBrokers: getEnv("KAFKA_BROKERS", "localhost:9092"),
-		DatabaseURL:  getEnv("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/scheduler?sslmode=disable"),
-		LogLevel:     getEnv("LOG_LEVEL", "info"),
-		LogFormat:    getEnv("LOG_FORMAT", "text"),
+		GRPCPort:           getEnvAsInt("SCHEDULER_GRPC_PORT", 50051),
+		KafkaBrokers:       getEnv("KAFKA_BROKERS", "localhost:9092"),
+		JobSubmissionTopic: getEnv("JOB_SUBMISSION_TOPIC", "job-submissions"),
+		JobResultTopic:     getEnv("JOB_RESULT_TOPIC", "job-results"),
+		DatabaseURL:        getEnv("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/scheduler?sslmode=disable"),
+		LogLevel:           getEnv("LOG_LEVEL", "info"),
+		LogFormat:          getEnv("LOG_FORMAT", "text"),
 	}
 }
 

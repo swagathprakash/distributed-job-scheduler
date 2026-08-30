@@ -1,0 +1,183 @@
+package kafka
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/segmentio/kafka-go"
+)
+
+// Topic naming convention helper for capabilities.
+func CapabilityTopic(jobType string) string {
+	return fmt.Sprintf("jobs.%s", jobType)
+}
+
+// TopicConfig defines configuration for topic creation.
+type TopicConfig struct {
+	NumPartitions     int
+	ReplicationFactor int
+}
+
+// EnsureTopics creates the specified topics if they do not exist.
+func EnsureTopics(ctx context.Context, brokers string, topicNames []string, cfg TopicConfig) error {
+	if len(topicNames) == 0 {
+		return nil
+	}
+
+	brokerList := strings.Split(brokers, ",")
+	if len(brokerList) == 0 || brokerList[0] == "" {
+		return errors.New("no kafka brokers provided")
+	}
+
+	conn, err := kafka.DialContext(ctx, "tcp", strings.TrimSpace(brokerList[0]))
+	if err != nil {
+		return fmt.Errorf("failed to dial kafka broker %s: %w", brokerList[0], err)
+	}
+	defer conn.Close()
+
+	topicConfigs := make([]kafka.TopicConfig, 0, len(topicNames))
+	for _, topic := range topicNames {
+		if strings.TrimSpace(topic) == "" {
+			continue
+		}
+		topicConfigs = append(topicConfigs, kafka.TopicConfig{
+			Topic:             topic,
+			NumPartitions:     cfg.NumPartitions,
+			ReplicationFactor: cfg.ReplicationFactor,
+		})
+	}
+
+	if len(topicConfigs) == 0 {
+		return nil
+	}
+
+	err = conn.CreateTopics(topicConfigs...)
+	if err != nil && !errors.Is(err, kafka.TopicAlreadyExists) {
+		return fmt.Errorf("failed to create topics: %w", err)
+	}
+
+	return nil
+}
+
+// Producer defines methods for publishing messages to Kafka.
+type Producer interface {
+	Publish(ctx context.Context, topic, key string, payload any) error
+	Close() error
+}
+
+// producer wraps kafka.Writer for publishing messages and implements Producer.
+type producer struct {
+	writer *kafka.Writer
+}
+
+// NewProducer creates a new kafka.Writer wrapper.
+func NewProducer(brokers string) Producer {
+	brokerList := strings.Split(brokers, ",")
+	for i := range brokerList {
+		brokerList[i] = strings.TrimSpace(brokerList[i])
+	}
+
+	writer := &kafka.Writer{
+		Addr:         kafka.TCP(brokerList...),
+		Balancer:     &kafka.LeastBytes{},
+		BatchTimeout: 10 * time.Millisecond,
+		Async:        false,
+	}
+
+	return &producer{writer: writer}
+}
+
+// Publish sends a JSON-serializable message with a key and optional topic override.
+func (p *producer) Publish(ctx context.Context, topic, key string, payload any) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("failed to marshal kafka message: %w", err)
+	}
+
+	msg := kafka.Message{
+		Topic: topic,
+		Key:   []byte(key),
+		Value: data,
+		Time:  time.Now().UTC(),
+	}
+
+	return p.writer.WriteMessages(ctx, msg)
+}
+
+// Close closes the producer writer.
+func (p *producer) Close() error {
+	return p.writer.Close()
+}
+
+// Consumer defines methods for consuming messages from Kafka.
+type Consumer interface {
+	FetchMessage(ctx context.Context) (kafka.Message, error)
+	CommitMessages(ctx context.Context, msgs ...kafka.Message) error
+	ReadMessage(ctx context.Context) (kafka.Message, error)
+	Close() error
+}
+
+// consumer wraps kafka.Reader for consuming messages and implements Consumer.
+type consumer struct {
+	reader *kafka.Reader
+}
+
+// ConsumerConfig configures a Kafka consumer reader.
+type ConsumerConfig struct {
+	Brokers  string
+	Topic    string
+	GroupID  string
+	MinBytes int
+	MaxBytes int
+}
+
+// NewConsumer creates a new Kafka Consumer.
+func NewConsumer(cfg ConsumerConfig) Consumer {
+	brokerList := strings.Split(cfg.Brokers, ",")
+	for i := range brokerList {
+		brokerList[i] = strings.TrimSpace(brokerList[i])
+	}
+
+	minBytes := cfg.MinBytes
+	if minBytes <= 0 {
+		minBytes = 10e3 // 10KB
+	}
+	maxBytes := cfg.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = 10e6 // 10MB
+	}
+
+	reader := kafka.NewReader(kafka.ReaderConfig{
+		Brokers:  brokerList,
+		GroupID:  cfg.GroupID,
+		Topic:    cfg.Topic,
+		MinBytes: minBytes,
+		MaxBytes: maxBytes,
+	})
+
+	return &consumer{reader: reader}
+}
+
+// FetchMessage reads a message from Kafka.
+func (c *consumer) FetchMessage(ctx context.Context) (kafka.Message, error) {
+	return c.reader.FetchMessage(ctx)
+}
+
+// CommitMessages commits offsets for processed messages.
+func (c *consumer) CommitMessages(ctx context.Context, msgs ...kafka.Message) error {
+	return c.reader.CommitMessages(ctx, msgs...)
+}
+
+// ReadMessage reads and automatically commits the offset.
+func (c *consumer) ReadMessage(ctx context.Context) (kafka.Message, error) {
+	return c.reader.ReadMessage(ctx)
+}
+
+// Close closes the consumer reader.
+func (c *consumer) Close() error {
+	return c.reader.Close()
+}
