@@ -1,4 +1,5 @@
-include local.env
+# Load environment variables from local.env if it exists
+-include local.env
 export $(shell sed 's/=.*//' local.env 2>/dev/null)
 
 DATABASE_URL ?= postgres://postgres:postgres@localhost:5432/scheduler?sslmode=disable
@@ -28,20 +29,16 @@ migrate-up:
 	goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" up
 
 migrate-down:
-	goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" down-to 0 || goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" down 1
-
-migrate-down-1:
 	goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" down
 
 migrate-status:
 	goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" status
 
 migrate-create:
-	@if [ -z "$(name)" ]; then echo "Error: 'name' is required. Example: make migrate-create name=add_column"; exit 1; fi
 	goose -dir $(MIGRATIONS_DIR) create $(name) sql
 
 proto:
-	protoc --go_out=. --go_opt=paths=source_relative \
+	PATH=$$PATH:$(HOME)/.local/bin:$(HOME)/go/bin:$(HOME)/sdk/go1.27.0/bin protoc --go_out=. --go_opt=paths=source_relative \
 		--go-grpc_out=. --go-grpc_opt=paths=source_relative \
 		proto/*.proto
 

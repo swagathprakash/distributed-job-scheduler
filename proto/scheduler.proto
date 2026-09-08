@@ -1,8 +1,8 @@
 syntax = "proto3";
 
-package scheduler.v1;
+package scheduler;
 
-option go_package = "github.com/swagathprakash/distributed-job-scheduler/proto/gen/v1;schedulerv1";
+option go_package = "github.com/swagathprakash/distributed-job-scheduler/proto";
 
 service WorkerRegistry {
   rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
