@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/swagathprakash/distributed-job-scheduler/internal/config"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/consumer"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/db"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/grpc/server"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/handlers"
@@ -88,10 +89,26 @@ func main() {
 		os.Exit(1)
 	}
 
+	// 5. Initialize Job Submission Kafka Consumer
+	submissionConsumer := consumer.NewSubmissionConsumer(consumer.SubmissionConsumerConfig{
+		Brokers:          cfg.KafkaBrokers,
+		Topic:            cfg.JobSubmissionTopic,
+		GroupID:          "scheduler",
+		SchedulerUseCase: schedulerUseCase,
+		Logger:           log,
+	})
+
 	// Start gRPC server in background
 	go func() {
 		if err := grpcServer.Start(); err != nil {
 			log.Error("gRPC server encountered an error", "error", err)
+		}
+	}()
+
+	// Start submission consumer loop in background
+	go func() {
+		if err := submissionConsumer.Start(ctx); err != nil {
+			log.Error("Job submission consumer encountered an error", "error", err)
 		}
 	}()
 
@@ -100,6 +117,9 @@ func main() {
 
 	// Stop components
 	grpcServer.Stop()
+	if err := submissionConsumer.Close(); err != nil {
+		log.Warn("Error closing submission consumer", "error", err)
+	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -107,3 +127,4 @@ func main() {
 	<-shutdownCtx.Done()
 	log.Info("Scheduler stopped successfully.")
 }
+

@@ -11,6 +11,7 @@ import (
 	"github.com/swagathprakash/distributed-job-scheduler/internal/config"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/grpc/client"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/worker"
 	pb "github.com/swagathprakash/distributed-job-scheduler/proto"
 )
 
@@ -79,12 +80,29 @@ func main() {
 
 	log.Info("Worker successfully registered with scheduler", "message", resp.GetMessage())
 
+	// 4. Start Kafka consumption for worker capabilities
+	consumerMgr := worker.NewConsumerManager(worker.ConsumerManagerConfig{
+		WorkerID:              cfg.WorkerID,
+		Brokers:               cfg.KafkaBrokers,
+		Capabilities:          capabilities,
+		Concurrency:           cfg.Concurrency,
+		MockExecutionDuration: 1 * time.Second,
+		Logger:                log,
+	})
+
+	go func() {
+		if err := consumerMgr.Start(ctx); err != nil {
+			log.Error("Worker consumer manager encountered an error", "error", err)
+		}
+	}()
+
 	<-ctx.Done()
 	log.Info("Shutdown signal received, shutting down worker gracefully...")
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	if err := consumerMgr.Stop(5 * time.Second); err != nil {
+		log.Warn("Error stopping consumer manager", "error", err)
+	}
 
-	<-shutdownCtx.Done()
 	log.Info("Worker stopped successfully.")
 }
+

@@ -16,6 +16,11 @@ func CapabilityTopic(jobType string) string {
 	return fmt.Sprintf("jobs.%s", jobType)
 }
 
+// Consumer group naming convention helper for worker capabilities.
+func WorkerConsumerGroup(jobType string) string {
+	return fmt.Sprintf("workers.%s", jobType)
+}
+
 // TopicConfig defines configuration for topic creation.
 type TopicConfig struct {
 	NumPartitions     int

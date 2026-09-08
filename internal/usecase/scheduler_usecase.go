@@ -28,6 +28,7 @@ type RegisterWorkerInput struct {
 // SchedulerUseCase defines business logic operations for the scheduler.
 type SchedulerUseCase interface {
 	RegisterWorker(ctx context.Context, input RegisterWorkerInput) error
+	ProcessJobSubmission(ctx context.Context, msg kafka.JobSubmissionMessage) error
 }
 
 type schedulerUseCase struct {
@@ -149,5 +150,36 @@ func (u *schedulerUseCase) RegisterWorker(ctx context.Context, input RegisterWor
 	})
 
 	u.logger.Info("Worker registration usecase completed successfully", "worker_id", input.WorkerID)
+	return nil
+}
+
+// ProcessJobSubmission validates and persists an incoming job submission as PENDING.
+func (u *schedulerUseCase) ProcessJobSubmission(ctx context.Context, msg kafka.JobSubmissionMessage) error {
+	if err := msg.Validate(); err != nil {
+		return fmt.Errorf("invalid job submission: %w", err)
+	}
+
+	createdAt := msg.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+
+	job := models.Job{
+		JobID:     msg.JobID,
+		JobType:   msg.JobType,
+		Payload:   msg.Payload,
+		Status:    "PENDING",
+		WorkerID:  nil,
+		Attempt:   0,
+		CreatedAt: createdAt,
+		UpdatedAt: time.Now().UTC(),
+	}
+
+	if err := u.jobRepo.CreateJob(ctx, nil, job); err != nil {
+		u.logger.Error("Failed to persist job submission in DB", "job_id", msg.JobID, "error", err)
+		return fmt.Errorf("failed to persist job: %w", err)
+	}
+
+	u.logger.Info("Job submission persisted successfully", "job_id", msg.JobID, "job_type", msg.JobType, "status", "PENDING")
 	return nil
 }
