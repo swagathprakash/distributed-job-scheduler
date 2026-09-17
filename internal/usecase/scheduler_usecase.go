@@ -31,6 +31,7 @@ type SchedulerUseCase interface {
 	RegisterWorker(ctx context.Context, input RegisterWorkerInput) error
 	ProcessJobSubmission(ctx context.Context, msg kafka.JobSubmissionMessage) error
 	DispatchJob(ctx context.Context, job models.Job) error
+	ProcessJobResult(ctx context.Context, msg kafka.JobResultMessage) error
 }
 
 type schedulerUseCase struct {
@@ -297,6 +298,67 @@ func (u *schedulerUseCase) DispatchJob(ctx context.Context, job models.Job) erro
 		"topic", topic,
 		"attempt", nextAttempt,
 		"assigned_at", assignedAt,
+	)
+
+	return nil
+}
+
+// ProcessJobResult handles worker execution results:
+// 1. Validates the result message contract.
+// 2. Correlates the result with the stored job in PostgreSQL.
+// 3. Updates job status to SUCCEEDED or FAILED with worker_id and execution attempt.
+func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobResultMessage) error {
+	if err := msg.Validate(); err != nil {
+		return fmt.Errorf("invalid job result message: %w", err)
+	}
+
+	u.logger.Info("Processing worker job result",
+		"job_id", msg.JobID,
+		"job_type", msg.JobType,
+		"worker_id", msg.WorkerID,
+		"status", msg.Status,
+		"attempt", msg.Attempt,
+		"started_at", msg.StartedAt,
+		"completed_at", msg.CompletedAt,
+	)
+
+	// Correlate with existing job in database
+	existingJob, err := u.jobRepo.GetJobByID(ctx, msg.JobID)
+	if err != nil {
+		u.logger.Error("Failed to query job for result correlation", "job_id", msg.JobID, "error", err)
+		return fmt.Errorf("failed to correlate job: %w", err)
+	}
+	if existingJob == nil {
+		u.logger.Warn("Received result for unknown job ID", "job_id", msg.JobID, "worker_id", msg.WorkerID)
+		return fmt.Errorf("job %s not found for result correlation", msg.JobID)
+	}
+
+	u.logger.Info("Correlated job result with stored job",
+		"job_id", msg.JobID,
+		"previous_status", existingJob.Status,
+		"previous_attempt", existingJob.Attempt,
+		"result_attempt", msg.Attempt,
+		"new_status", msg.Status,
+		"worker_id", msg.WorkerID,
+	)
+
+	// Update job state in PostgreSQL
+	workerID := msg.WorkerID
+	if err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, msg.Status, msg.Attempt, &workerID); err != nil {
+		u.logger.Error("Failed to update job status in DB from result",
+			"job_id", msg.JobID,
+			"status", msg.Status,
+			"worker_id", workerID,
+			"error", err,
+		)
+		return fmt.Errorf("failed to update job status: %w", err)
+	}
+
+	u.logger.Info("Successfully updated job state from worker result",
+		"job_id", msg.JobID,
+		"status", msg.Status,
+		"worker_id", workerID,
+		"attempt", msg.Attempt,
 	)
 
 	return nil

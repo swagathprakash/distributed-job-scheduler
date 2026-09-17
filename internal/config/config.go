@@ -52,6 +52,7 @@ func LoadWorkerConfig() *WorkerConfig {
 		WorkerID:        getEnv("WORKER_ID", hostname),
 		SchedulerTarget: getEnv("SCHEDULER_TARGET", "localhost:50051"),
 		KafkaBrokers:    getEnv("KAFKA_BROKERS", "localhost:9092"),
+		JobResultTopic:  getEnv("JOB_RESULT_TOPIC", "job-results"),
 		Capabilities:    getEnv("WORKER_CAPABILITIES", "video_processing"),
 		Concurrency:     getEnvAsInt("WORKER_CONCURRENCY", 2),
 		LogLevel:        getEnv("LOG_LEVEL", "info"),

@@ -3,6 +3,7 @@ package kafka
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -63,4 +64,27 @@ type JobResultMessage struct {
 	Error       *string         `json:"error,omitempty"`
 	StartedAt   time.Time       `json:"started_at"`
 	CompletedAt time.Time       `json:"completed_at"`
+}
+
+// Validate checks that required fields in JobResultMessage are present and valid.
+func (m *JobResultMessage) Validate() error {
+	if strings.TrimSpace(m.JobID) == "" {
+		return errors.New("job_id is required")
+	}
+	if strings.TrimSpace(m.JobType) == "" {
+		return errors.New("job_type is required")
+	}
+	if strings.TrimSpace(m.WorkerID) == "" {
+		return errors.New("worker_id is required")
+	}
+	if strings.TrimSpace(m.Status) == "" {
+		return errors.New("status is required")
+	}
+	if m.Status != "SUCCEEDED" && m.Status != "FAILED" {
+		return fmt.Errorf("status must be SUCCEEDED or FAILED, got %q", m.Status)
+	}
+	if m.Attempt < 0 {
+		return errors.New("attempt must be non-negative")
+	}
+	return nil
 }

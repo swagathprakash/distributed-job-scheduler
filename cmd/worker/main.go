@@ -84,6 +84,7 @@ func main() {
 	consumerMgr := worker.NewConsumerManager(worker.ConsumerManagerConfig{
 		WorkerID:              cfg.WorkerID,
 		Brokers:               cfg.KafkaBrokers,
+		ResultTopic:           cfg.JobResultTopic,
 		Capabilities:          capabilities,
 		Concurrency:           cfg.Concurrency,
 		MockExecutionDuration: 1 * time.Second,

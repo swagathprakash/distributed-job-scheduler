@@ -38,6 +38,7 @@ func main() {
 	payloadFlag := flag.String("payload", `{"video_url": "https://example.com/demo.mp4", "resolution": "1080p"}`, "Job payload JSON string")
 	countFlag := flag.Int("count", 1, "Number of jobs to submit")
 	idFlag := flag.String("id", "", "Optional explicit Job ID (generates UUID by default)")
+	failFlag := flag.Bool("fail", false, "Simulate worker execution failure")
 
 	flag.Parse()
 
@@ -46,16 +47,22 @@ func main() {
 		Format: "text",
 	})
 
+	payloadStr := *payloadFlag
+	if *failFlag && payloadStr == `{"video_url": "https://example.com/demo.mp4", "resolution": "1080p"}` {
+		payloadStr = `{"video_url": "https://example.com/demo.mp4", "resolution": "1080p", "simulate_failure": true, "error_message": "test simulated execution failure"}`
+	}
+
 	log.Info("Starting test-client job publisher...",
 		"brokers", *brokersFlag,
 		"topic", *topicFlag,
 		"job_type", *typeFlag,
 		"count", *countFlag,
+		"simulate_failure", *failFlag,
 	)
 
 	// Validate payload as valid JSON
 	var dummy any
-	if err := json.Unmarshal([]byte(*payloadFlag), &dummy); err != nil {
+	if err := json.Unmarshal([]byte(payloadStr), &dummy); err != nil {
 		log.Error("Invalid JSON provided for -payload flag", "error", err)
 		os.Exit(1)
 	}
@@ -79,7 +86,7 @@ func main() {
 		submission := kafka.JobSubmissionMessage{
 			JobID:     jobID,
 			JobType:   *typeFlag,
-			Payload:   json.RawMessage(*payloadFlag),
+			Payload:   json.RawMessage(payloadStr),
 			CreatedAt: time.Now().UTC(),
 		}
 

@@ -18,9 +18,11 @@ import (
 type ConsumerManagerConfig struct {
 	WorkerID              string
 	Brokers               string
+	ResultTopic           string
 	Capabilities          []string
 	Concurrency           int
 	MockExecutionDuration time.Duration
+	Producer              schedulerKafka.Producer
 	Logger                logger.Logger
 }
 
@@ -35,11 +37,13 @@ type capabilityConsumer struct {
 type ConsumerManager struct {
 	workerID              string
 	brokers               string
+	resultTopic           string
 	capabilities          []string
 	concurrency           int
 	mockExecutionDuration time.Duration
 	logger                logger.Logger
 	consumers             []*capabilityConsumer
+	producer              schedulerKafka.Producer
 	sem                   chan struct{}
 	inFlightWg            sync.WaitGroup
 }
@@ -54,6 +58,16 @@ func NewConsumerManager(cfg ConsumerManagerConfig) *ConsumerManager {
 	mockDuration := cfg.MockExecutionDuration
 	if mockDuration <= 0 {
 		mockDuration = 1 * time.Second
+	}
+
+	resultTopic := cfg.ResultTopic
+	if resultTopic == "" {
+		resultTopic = "job-results"
+	}
+
+	producer := cfg.Producer
+	if producer == nil && cfg.Brokers != "" {
+		producer = schedulerKafka.NewProducer(cfg.Brokers)
 	}
 
 	var consumers []*capabilityConsumer
@@ -78,11 +92,13 @@ func NewConsumerManager(cfg ConsumerManagerConfig) *ConsumerManager {
 	return &ConsumerManager{
 		workerID:              cfg.WorkerID,
 		brokers:               cfg.Brokers,
+		resultTopic:           resultTopic,
 		capabilities:          cfg.Capabilities,
 		concurrency:           concurrency,
 		mockExecutionDuration: mockDuration,
 		logger:                cfg.Logger,
 		consumers:             consumers,
+		producer:              producer,
 		sem:                   make(chan struct{}, concurrency),
 	}
 }
@@ -184,7 +200,7 @@ func (m *ConsumerManager) runConsumer(ctx context.Context, c *capabilityConsumer
 	}
 }
 
-// executeMockJob executes a mock job and commits the offset upon completion.
+// executeMockJob executes a mock job, publishes the outcome to job-results, and commits the offset.
 func (m *ConsumerManager) executeMockJob(ctx context.Context, consumer schedulerKafka.Consumer, msg kafka.Message, job schedulerKafka.JobAssignmentMessage) {
 	startTime := time.Now().UTC()
 	m.logger.Info("Started executing job",
@@ -194,6 +210,27 @@ func (m *ConsumerManager) executeMockJob(ctx context.Context, consumer scheduler
 		"worker_id", m.workerID,
 		"started_at", startTime,
 	)
+
+	// Check if payload requests simulated failure
+	var payloadMap map[string]any
+	simulateFailure := false
+	var failureReason string
+	if len(job.Payload) > 0 {
+		if err := json.Unmarshal(job.Payload, &payloadMap); err == nil {
+			if val, ok := payloadMap["simulate_failure"].(bool); ok && val {
+				simulateFailure = true
+			}
+			if val, ok := payloadMap["fail"].(bool); ok && val {
+				simulateFailure = true
+			}
+			if reason, ok := payloadMap["error_message"].(string); ok {
+				failureReason = reason
+			}
+		}
+	}
+	if simulateFailure && failureReason == "" {
+		failureReason = "mock execution simulated failure"
+	}
 
 	// Simulate work
 	select {
@@ -206,13 +243,68 @@ func (m *ConsumerManager) executeMockJob(ctx context.Context, consumer scheduler
 	completedTime := time.Now().UTC()
 	duration := completedTime.Sub(startTime)
 
-	m.logger.Info("Finished executing job successfully",
-		"job_id", job.JobID,
-		"job_type", job.JobType,
-		"attempt", job.Attempt,
-		"worker_id", m.workerID,
-		"duration", duration.String(),
-	)
+	status := "SUCCEEDED"
+	var result json.RawMessage
+	var errorPtr *string
+
+	if simulateFailure {
+		status = "FAILED"
+		errorPtr = &failureReason
+		m.logger.Warn("Mock job execution failed",
+			"job_id", job.JobID,
+			"job_type", job.JobType,
+			"attempt", job.Attempt,
+			"worker_id", m.workerID,
+			"error", failureReason,
+			"duration", duration.String(),
+		)
+	} else {
+		status = "SUCCEEDED"
+		result = json.RawMessage(fmt.Sprintf(`{"status":"completed","output":"processed job %s"}`, job.JobID))
+		m.logger.Info("Finished executing job successfully",
+			"job_id", job.JobID,
+			"job_type", job.JobType,
+			"attempt", job.Attempt,
+			"worker_id", m.workerID,
+			"duration", duration.String(),
+		)
+	}
+
+	// Publish job result to Kafka
+	resultMsg := schedulerKafka.JobResultMessage{
+		JobID:       job.JobID,
+		JobType:     job.JobType,
+		WorkerID:    m.workerID,
+		Attempt:     job.Attempt,
+		Status:      status,
+		Result:      result,
+		Error:       errorPtr,
+		StartedAt:   startTime,
+		CompletedAt: completedTime,
+	}
+
+	if m.producer != nil {
+		publishCtx, cancelPublish := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelPublish()
+
+		if err := m.producer.Publish(publishCtx, m.resultTopic, job.JobID, resultMsg); err != nil {
+			m.logger.Error("Failed to publish job result to Kafka",
+				"job_id", job.JobID,
+				"topic", m.resultTopic,
+				"error", err,
+			)
+		} else {
+			m.logger.Info("Successfully published job result to Kafka",
+				"job_id", job.JobID,
+				"topic", m.resultTopic,
+				"status", status,
+				"attempt", job.Attempt,
+				"worker_id", m.workerID,
+			)
+		}
+	} else {
+		m.logger.Warn("Kafka producer is not configured on worker; skipping result publication", "job_id", job.JobID)
+	}
 
 	// Commit message offset
 	commitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -223,7 +315,7 @@ func (m *ConsumerManager) executeMockJob(ctx context.Context, consumer scheduler
 	}
 }
 
-// Stop cleanly stops consumers and waits for in-flight jobs to finish with a timeout.
+// Stop cleanly stops consumers, producer, and waits for in-flight jobs to finish with a timeout.
 func (m *ConsumerManager) Stop(timeout time.Duration) error {
 	m.logger.Info("Shutting down worker capability consumers...")
 
@@ -249,8 +341,14 @@ func (m *ConsumerManager) Stop(timeout time.Duration) error {
 		m.logger.Warn("Timed out waiting for in-flight jobs to complete during shutdown")
 	}
 
+	if m.producer != nil {
+		if err := m.producer.Close(); err != nil {
+			closeErrors = append(closeErrors, err)
+		}
+	}
+
 	if len(closeErrors) > 0 {
-		return fmt.Errorf("errors closing consumers: %v", closeErrors)
+		return fmt.Errorf("errors closing worker resources: %v", closeErrors)
 	}
 	return nil
 }

@@ -106,6 +106,15 @@ func main() {
 		Logger:           log,
 	})
 
+	// 6. Initialize Job Result Kafka Consumer
+	resultConsumer := consumer.NewResultConsumer(consumer.ResultConsumerConfig{
+		Brokers:          cfg.KafkaBrokers,
+		Topic:            cfg.JobResultTopic,
+		GroupID:          "scheduler-results",
+		SchedulerUseCase: schedulerUseCase,
+		Logger:           log,
+	})
+
 	// Start gRPC server in background
 	go func() {
 		if err := grpcServer.Start(); err != nil {
@@ -120,6 +129,13 @@ func main() {
 		}
 	}()
 
+	// Start result consumer loop in background
+	go func() {
+		if err := resultConsumer.Start(ctx); err != nil {
+			log.Error("Job result consumer encountered an error", "error", err)
+		}
+	}()
+
 	<-ctx.Done()
 	log.Info("Shutdown signal received, shutting down scheduler gracefully...")
 
@@ -127,6 +143,9 @@ func main() {
 	grpcServer.Stop()
 	if err := submissionConsumer.Close(); err != nil {
 		log.Warn("Error closing submission consumer", "error", err)
+	}
+	if err := resultConsumer.Close(); err != nil {
+		log.Warn("Error closing result consumer", "error", err)
 	}
 	if err := producer.Close(); err != nil {
 		log.Warn("Error closing Kafka producer", "error", err)
