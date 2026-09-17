@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -29,6 +30,7 @@ type RegisterWorkerInput struct {
 type SchedulerUseCase interface {
 	RegisterWorker(ctx context.Context, input RegisterWorkerInput) error
 	ProcessJobSubmission(ctx context.Context, msg kafka.JobSubmissionMessage) error
+	DispatchJob(ctx context.Context, job models.Job) error
 }
 
 type schedulerUseCase struct {
@@ -38,6 +40,7 @@ type schedulerUseCase struct {
 	capabilityRepo repository.CapabilityRepository
 	registry       worker_registry.Registry
 	kafkaBrokers   string
+	producer       kafka.Producer
 	logger         logger.Logger
 }
 
@@ -49,11 +52,17 @@ type UseCaseConfig struct {
 	CapabilityRepo repository.CapabilityRepository
 	Registry       worker_registry.Registry
 	KafkaBrokers   string
+	Producer       kafka.Producer
 	Logger         logger.Logger
 }
 
 // NewSchedulerUseCase creates a new SchedulerUseCase instance.
 func NewSchedulerUseCase(cfg UseCaseConfig) SchedulerUseCase {
+	producer := cfg.Producer
+	if producer == nil && cfg.KafkaBrokers != "" {
+		producer = kafka.NewProducer(cfg.KafkaBrokers)
+	}
+
 	return &schedulerUseCase{
 		db:             cfg.DB,
 		jobRepo:        cfg.JobRepo,
@@ -61,6 +70,7 @@ func NewSchedulerUseCase(cfg UseCaseConfig) SchedulerUseCase {
 		capabilityRepo: cfg.CapabilityRepo,
 		registry:       cfg.Registry,
 		kafkaBrokers:   cfg.KafkaBrokers,
+		producer:       producer,
 		logger:         cfg.Logger,
 	}
 }
@@ -153,7 +163,8 @@ func (u *schedulerUseCase) RegisterWorker(ctx context.Context, input RegisterWor
 	return nil
 }
 
-// ProcessJobSubmission validates and persists an incoming job submission as PENDING.
+// ProcessJobSubmission validates, persists an incoming job submission as PENDING,
+// and dispatches it to the appropriate worker capability topic.
 func (u *schedulerUseCase) ProcessJobSubmission(ctx context.Context, msg kafka.JobSubmissionMessage) error {
 	if err := msg.Validate(); err != nil {
 		return fmt.Errorf("invalid job submission: %w", err)
@@ -181,5 +192,112 @@ func (u *schedulerUseCase) ProcessJobSubmission(ctx context.Context, msg kafka.J
 	}
 
 	u.logger.Info("Job submission persisted successfully", "job_id", msg.JobID, "job_type", msg.JobType, "status", "PENDING")
+
+	// Dispatch job to capability topic
+	if err := u.DispatchJob(ctx, job); err != nil {
+		u.logger.Error("Failed to dispatch job", "job_id", msg.JobID, "job_type", msg.JobType, "error", err)
+		return fmt.Errorf("failed to dispatch job: %w", err)
+	}
+
+	return nil
+}
+
+// DispatchJob handles routing and dispatching of a job to its capability topic:
+// 1. Determines topic name from job_type (jobs.<job_type>).
+// 2. Checks worker capability availability in registry and logs warning if no workers exist.
+// 3. Ensures capability Kafka topic exists.
+// 4. Updates PostgreSQL state to ASSIGNED and increments attempt.
+// 5. Publishes JobAssignmentMessage to Kafka capability topic.
+func (u *schedulerUseCase) DispatchJob(ctx context.Context, job models.Job) error {
+	topic := kafka.CapabilityTopic(job.JobType)
+
+	// Check worker registry for capability availability
+	workers := u.registry.GetWorkersByCapability(job.JobType)
+	if len(workers) == 0 {
+		u.logger.Warn("Dispatching job with no active registered workers for capability",
+			"job_id", job.JobID,
+			"job_type", job.JobType,
+			"topic", topic,
+		)
+	} else {
+		u.logger.Info("Active workers available for job capability",
+			"job_id", job.JobID,
+			"job_type", job.JobType,
+			"topic", topic,
+			"active_workers", len(workers),
+		)
+	}
+
+	// Ensure capability topic exists idempotently in Kafka
+	if u.kafkaBrokers != "" {
+		topicCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		if err := kafka.EnsureTopics(topicCtx, u.kafkaBrokers, []string{topic}, kafka.TopicConfig{
+			NumPartitions:     1,
+			ReplicationFactor: 1,
+		}); err != nil {
+			u.logger.Warn("Failed to ensure Kafka topic before dispatch", "topic", topic, "error", err)
+		}
+	}
+
+	nextAttempt := job.Attempt + 1
+	assignedAt := time.Now().UTC()
+
+	// Dual-write step 1: Update PostgreSQL state to ASSIGNED with incremented attempt
+	if err := u.jobRepo.UpdateJobStatus(ctx, nil, job.JobID, "ASSIGNED", nextAttempt, nil); err != nil {
+		u.logger.Error("Failed to update job state to ASSIGNED in database",
+			"job_id", job.JobID,
+			"attempt", nextAttempt,
+			"error", err,
+		)
+		return fmt.Errorf("failed to update job status: %w", err)
+	}
+
+	u.logger.Info("Job state updated to ASSIGNED in PostgreSQL",
+		"job_id", job.JobID,
+		"job_type", job.JobType,
+		"attempt", nextAttempt,
+		"status", "ASSIGNED",
+	)
+
+	// Dual-write step 2: Publish JobAssignmentMessage to Kafka capability topic
+	assignment := kafka.JobAssignmentMessage{
+		JobID:      job.JobID,
+		JobType:    job.JobType,
+		Payload:    job.Payload,
+		Attempt:    nextAttempt,
+		AssignedAt: assignedAt,
+	}
+
+	if err := assignment.Validate(); err != nil {
+		u.logger.Error("Constructed invalid job assignment message", "job_id", job.JobID, "error", err)
+		return fmt.Errorf("invalid assignment message: %w", err)
+	}
+
+	if u.producer == nil {
+		u.logger.Error("Kafka producer is not configured; cannot publish job assignment", "job_id", job.JobID)
+		return errors.New("kafka producer is not initialized")
+	}
+
+	if err := u.producer.Publish(ctx, topic, job.JobID, assignment); err != nil {
+		u.logger.Error("Failed to publish job assignment to Kafka capability topic",
+			"job_id", job.JobID,
+			"job_type", job.JobType,
+			"topic", topic,
+			"attempt", nextAttempt,
+			"error", err,
+		)
+		return fmt.Errorf("failed to publish job assignment to %s: %w", topic, err)
+	}
+
+	u.logger.Info("Successfully dispatched job assignment to Kafka capability topic",
+		"job_id", job.JobID,
+		"job_type", job.JobType,
+		"topic", topic,
+		"attempt", nextAttempt,
+		"assigned_at", assignedAt,
+	)
+
 	return nil
 }

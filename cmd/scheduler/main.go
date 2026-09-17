@@ -57,7 +57,14 @@ func main() {
 		log.Info("Ensured required Kafka topics exist", "topics", topics)
 	}
 
-	// 3. Initialize Repositories, Registry, and UseCase
+	// 3. Initialize Repositories, Registry, Kafka Producer, and UseCase
+	producer := kafka.NewProducer(cfg.KafkaBrokers)
+	defer func() {
+		if err := producer.Close(); err != nil {
+			log.Warn("Failed to close Kafka producer", "error", err)
+		}
+	}()
+
 	jobRepo := repository.NewJobRepository(dbConn)
 	workerRepo := repository.NewWorkerRepository(dbConn)
 	capabilityRepo := repository.NewCapabilityRepository(dbConn)
@@ -70,6 +77,7 @@ func main() {
 		CapabilityRepo: capabilityRepo,
 		Registry:       inMemoryRegistry,
 		KafkaBrokers:   cfg.KafkaBrokers,
+		Producer:       producer,
 		Logger:         log,
 	})
 
@@ -119,6 +127,9 @@ func main() {
 	grpcServer.Stop()
 	if err := submissionConsumer.Close(); err != nil {
 		log.Warn("Error closing submission consumer", "error", err)
+	}
+	if err := producer.Close(); err != nil {
+		log.Warn("Error closing Kafka producer", "error", err)
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

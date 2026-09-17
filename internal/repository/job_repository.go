@@ -16,6 +16,7 @@ type JobRepository interface {
 	CreateJob(ctx context.Context, tx *sql.Tx, job models.Job) error
 	GetJobByID(ctx context.Context, jobID string) (*models.Job, error)
 	ListJobs(ctx context.Context, jobID *string) ([]models.Job, error)
+	UpdateJobStatus(ctx context.Context, tx *sql.Tx, jobID string, status string, attempt int, workerID *string) error
 }
 
 // jobRepository implements JobRepository.
@@ -138,4 +139,30 @@ func (r *jobRepository) ListJobs(ctx context.Context, jobID *string) ([]models.J
 	}
 
 	return jobs, nil
+}
+
+// UpdateJobStatus updates the status, attempt count, optional worker_id, and updated_at for a job.
+func (r *jobRepository) UpdateJobStatus(ctx context.Context, tx *sql.Tx, jobID string, status string, attempt int, workerID *string) error {
+	query := `
+		UPDATE jobs
+		SET status = $1, attempt = $2, worker_id = $3, updated_at = $4
+		WHERE job_id = $5
+	`
+
+	now := time.Now().UTC()
+	exec := r.db.GetExecutor(tx)
+	res, err := exec.ExecContext(ctx, query, status, attempt, workerID, now, jobID)
+	if err != nil {
+		return fmt.Errorf("failed to update job status for %s: %w", jobID, err)
+	}
+
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	if rows == 0 {
+		return fmt.Errorf("job not found: %s", jobID)
+	}
+
+	return nil
 }
