@@ -27,7 +27,12 @@ func main() {
 		Format: cfg.LogFormat,
 	})
 
-	log.Info("Starting Scheduler service...", "grpc_port", cfg.GRPCPort, "kafka_brokers", cfg.KafkaBrokers)
+	log.Info("Starting Scheduler service...",
+		"grpc_port", cfg.GRPCPort,
+		"kafka_brokers", cfg.KafkaBrokers,
+		"retry_enabled", cfg.RetryEnabled,
+		"max_retry_attempts", cfg.MaxRetryAttempts,
+	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -79,6 +84,10 @@ func main() {
 		KafkaBrokers:   cfg.KafkaBrokers,
 		Producer:       producer,
 		Logger:         log,
+		Retry: usecase.RetryConfig{
+			Enabled:     cfg.RetryEnabled,
+			MaxAttempts: cfg.MaxRetryAttempts,
+		},
 	})
 
 	// 4. Initialize Scheduler gRPC Handler & Server

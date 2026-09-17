@@ -34,6 +34,12 @@ type SchedulerUseCase interface {
 	ProcessJobResult(ctx context.Context, msg kafka.JobResultMessage) error
 }
 
+// RetryConfig holds parameters for scheduler job retry behavior.
+type RetryConfig struct {
+	Enabled     bool
+	MaxAttempts int
+}
+
 type schedulerUseCase struct {
 	db             db.DB
 	jobRepo        repository.JobRepository
@@ -43,6 +49,7 @@ type schedulerUseCase struct {
 	kafkaBrokers   string
 	producer       kafka.Producer
 	logger         logger.Logger
+	retryConfig    RetryConfig
 }
 
 // UseCaseConfig holds dependencies for creating a SchedulerUseCase.
@@ -55,6 +62,7 @@ type UseCaseConfig struct {
 	KafkaBrokers   string
 	Producer       kafka.Producer
 	Logger         logger.Logger
+	Retry          RetryConfig
 }
 
 // NewSchedulerUseCase creates a new SchedulerUseCase instance.
@@ -62,6 +70,11 @@ func NewSchedulerUseCase(cfg UseCaseConfig) SchedulerUseCase {
 	producer := cfg.Producer
 	if producer == nil && cfg.KafkaBrokers != "" {
 		producer = kafka.NewProducer(cfg.KafkaBrokers)
+	}
+
+	retryConfig := cfg.Retry
+	if retryConfig.MaxAttempts <= 0 {
+		retryConfig.MaxAttempts = 3
 	}
 
 	return &schedulerUseCase{
@@ -73,6 +86,7 @@ func NewSchedulerUseCase(cfg UseCaseConfig) SchedulerUseCase {
 		kafkaBrokers:   cfg.KafkaBrokers,
 		producer:       producer,
 		logger:         cfg.Logger,
+		retryConfig:    retryConfig,
 	}
 }
 
@@ -306,7 +320,15 @@ func (u *schedulerUseCase) DispatchJob(ctx context.Context, job models.Job) erro
 // ProcessJobResult handles worker execution results:
 // 1. Validates the result message contract.
 // 2. Correlates the result with the stored job in PostgreSQL.
-// 3. Updates job status to SUCCEEDED or FAILED with worker_id and execution attempt.
+// 3. Handles successful execution or failed-job transition with retry logic:
+//    - If SUCCEEDED: updates DB status to SUCCEEDED with worker_id and attempt.
+//    - If FAILED and retry is enabled and attempt < MaxAttempts:
+//        - Logs retry decision.
+//        - Returns job to PENDING in PostgreSQL.
+//        - Re-dispatches job via DispatchJob (which increments attempt to attempt+1 and updates DB to ASSIGNED).
+//    - If FAILED and retry is disabled or attempt >= MaxAttempts:
+//        - Logs terminal failure decision.
+//        - Marks job as permanently FAILED in PostgreSQL.
 func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobResultMessage) error {
 	if err := msg.Validate(); err != nil {
 		return fmt.Errorf("invalid job result message: %w", err)
@@ -338,27 +360,118 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 		"previous_status", existingJob.Status,
 		"previous_attempt", existingJob.Attempt,
 		"result_attempt", msg.Attempt,
-		"new_status", msg.Status,
+		"result_status", msg.Status,
 		"worker_id", msg.WorkerID,
 	)
 
-	// Update job state in PostgreSQL
-	workerID := msg.WorkerID
-	if err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, msg.Status, msg.Attempt, &workerID); err != nil {
-		u.logger.Error("Failed to update job status in DB from result",
+	// If job has already succeeded, ignore duplicate or out-of-order results
+	if existingJob.Status == "SUCCEEDED" {
+		u.logger.Warn("Ignoring result for already SUCCEEDED job",
 			"job_id", msg.JobID,
 			"status", msg.Status,
-			"worker_id", workerID,
-			"error", err,
+			"result_attempt", msg.Attempt,
 		)
-		return fmt.Errorf("failed to update job status: %w", err)
+		return nil
 	}
 
-	u.logger.Info("Successfully updated job state from worker result",
+	workerID := msg.WorkerID
+
+	// Handle successful execution
+	if msg.Status == "SUCCEEDED" {
+		if err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, "SUCCEEDED", msg.Attempt, &workerID); err != nil {
+			u.logger.Error("Failed to update job status to SUCCEEDED in DB",
+				"job_id", msg.JobID,
+				"worker_id", workerID,
+				"error", err,
+			)
+			return fmt.Errorf("failed to update job status: %w", err)
+		}
+
+		u.logger.Info("Successfully marked job as SUCCEEDED in PostgreSQL",
+			"job_id", msg.JobID,
+			"status", "SUCCEEDED",
+			"worker_id", workerID,
+			"attempt", msg.Attempt,
+		)
+		return nil
+	}
+
+	// Handle FAILED execution: evaluate retry policy
+	canRetry := u.retryConfig.Enabled && (msg.Attempt < u.retryConfig.MaxAttempts)
+
+	if !canRetry {
+		// Retries disabled or max attempts reached -> terminal failure
+		if err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, "FAILED", msg.Attempt, &workerID); err != nil {
+			u.logger.Error("Failed to update job status to FAILED in DB",
+				"job_id", msg.JobID,
+				"worker_id", workerID,
+				"error", err,
+			)
+			return fmt.Errorf("failed to update job status: %w", err)
+		}
+
+		if !u.retryConfig.Enabled {
+			u.logger.Warn("Job execution failed and retries are disabled; marked as terminal FAILED",
+				"job_id", msg.JobID,
+				"attempt", msg.Attempt,
+				"worker_id", workerID,
+			)
+		} else {
+			u.logger.Warn("Job execution failed and exhausted all retry attempts; marked as terminal FAILED",
+				"job_id", msg.JobID,
+				"attempt", msg.Attempt,
+				"max_attempts", u.retryConfig.MaxAttempts,
+				"worker_id", workerID,
+			)
+		}
+		return nil
+	}
+
+	// Retry is eligible:
+	// 1. Log retry decision
+	u.logger.Info("Job execution failed but is eligible for retry; returning to PENDING and re-dispatching",
 		"job_id", msg.JobID,
-		"status", msg.Status,
-		"worker_id", workerID,
+		"failed_attempt", msg.Attempt,
+		"max_attempts", u.retryConfig.MaxAttempts,
+		"last_worker_id", workerID,
+	)
+
+	// 2. Return retryable job to PENDING in PostgreSQL (worker_id reset to nil)
+	if err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, "PENDING", msg.Attempt, nil); err != nil {
+		u.logger.Error("Failed to reset retryable job to PENDING in DB",
+			"job_id", msg.JobID,
+			"error", err,
+		)
+		return fmt.Errorf("failed to reset job to PENDING for retry: %w", err)
+	}
+
+	u.logger.Info("Job state reset to PENDING in PostgreSQL for retry",
+		"job_id", msg.JobID,
+		"status", "PENDING",
 		"attempt", msg.Attempt,
+	)
+
+	// 3. Re-dispatch job to worker capability topic (DispatchJob will increment attempt to msg.Attempt + 1 and set state to ASSIGNED)
+	jobToRetry := *existingJob
+	jobToRetry.Attempt = msg.Attempt
+	jobToRetry.Status = "PENDING"
+	jobToRetry.WorkerID = nil
+
+	if err := u.DispatchJob(ctx, jobToRetry); err != nil {
+		u.logger.Error("Failed to re-dispatch retryable job",
+			"job_id", msg.JobID,
+			"job_type", msg.JobType,
+			"next_attempt", msg.Attempt+1,
+			"error", err,
+		)
+		return fmt.Errorf("failed to re-dispatch retryable job %s: %w", msg.JobID, err)
+	}
+
+	u.logger.Info("Successfully re-dispatched failed job for retry",
+		"job_id", msg.JobID,
+		"job_type", msg.JobType,
+		"attempt", msg.Attempt+1,
+		"max_attempts", u.retryConfig.MaxAttempts,
 	)
 
 	return nil

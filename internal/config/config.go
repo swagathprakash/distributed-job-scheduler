@@ -14,6 +14,8 @@ type SchedulerConfig struct {
 	DatabaseURL        string
 	LogLevel           string
 	LogFormat          string
+	RetryEnabled       bool
+	MaxRetryAttempts   int
 }
 
 // WorkerConfig holds configuration settings for the worker service.
@@ -38,6 +40,8 @@ func LoadSchedulerConfig() *SchedulerConfig {
 		DatabaseURL:        getEnv("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/scheduler?sslmode=disable"),
 		LogLevel:           getEnv("LOG_LEVEL", "info"),
 		LogFormat:          getEnv("LOG_FORMAT", "text"),
+		RetryEnabled:       getEnvAsBool("RETRY_ENABLED", true),
+		MaxRetryAttempts:   getEnvAsInt("MAX_RETRY_ATTEMPTS", 3),
 	}
 }
 
@@ -73,6 +77,18 @@ func getEnvAsInt(key string, defaultVal int) int {
 		return defaultVal
 	}
 	val, err := strconv.Atoi(valStr)
+	if err != nil {
+		return defaultVal
+	}
+	return val
+}
+
+func getEnvAsBool(key string, defaultVal bool) bool {
+	valStr := getEnv(key, "")
+	if valStr == "" {
+		return defaultVal
+	}
+	val, err := strconv.ParseBool(valStr)
 	if err != nil {
 		return defaultVal
 	}

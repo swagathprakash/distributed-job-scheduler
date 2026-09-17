@@ -223,7 +223,13 @@ func (m *ConsumerManager) executeMockJob(ctx context.Context, consumer scheduler
 			if val, ok := payloadMap["fail"].(bool); ok && val {
 				simulateFailure = true
 			}
-			if reason, ok := payloadMap["error_message"].(string); ok {
+			if val, ok := payloadMap["fail_until_attempt"].(float64); ok {
+				if float64(job.Attempt) <= val {
+					simulateFailure = true
+					failureReason = fmt.Sprintf("mock execution simulated failure for attempt %d (fail_until_attempt %d)", job.Attempt, int(val))
+				}
+			}
+			if reason, ok := payloadMap["error_message"].(string); ok && failureReason == "" {
 				failureReason = reason
 			}
 		}

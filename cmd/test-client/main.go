@@ -38,7 +38,8 @@ func main() {
 	payloadFlag := flag.String("payload", `{"video_url": "https://example.com/demo.mp4", "resolution": "1080p"}`, "Job payload JSON string")
 	countFlag := flag.Int("count", 1, "Number of jobs to submit")
 	idFlag := flag.String("id", "", "Optional explicit Job ID (generates UUID by default)")
-	failFlag := flag.Bool("fail", false, "Simulate worker execution failure")
+	failFlag := flag.Bool("fail", false, "Simulate worker execution failure for all attempts")
+	failUntilAttemptFlag := flag.Int("fail-until-attempt", 0, "Simulate worker failure until this attempt number is reached (e.g. 1 to fail attempt 1 and succeed on attempt 2)")
 
 	flag.Parse()
 
@@ -50,6 +51,8 @@ func main() {
 	payloadStr := *payloadFlag
 	if *failFlag && payloadStr == `{"video_url": "https://example.com/demo.mp4", "resolution": "1080p"}` {
 		payloadStr = `{"video_url": "https://example.com/demo.mp4", "resolution": "1080p", "simulate_failure": true, "error_message": "test simulated execution failure"}`
+	} else if *failUntilAttemptFlag > 0 && payloadStr == `{"video_url": "https://example.com/demo.mp4", "resolution": "1080p"}` {
+		payloadStr = fmt.Sprintf(`{"video_url": "https://example.com/demo.mp4", "resolution": "1080p", "fail_until_attempt": %d, "error_message": "test simulated retryable failure"}`, *failUntilAttemptFlag)
 	}
 
 	log.Info("Starting test-client job publisher...",
@@ -58,6 +61,7 @@ func main() {
 		"job_type", *typeFlag,
 		"count", *countFlag,
 		"simulate_failure", *failFlag,
+		"fail_until_attempt", *failUntilAttemptFlag,
 	)
 
 	// Validate payload as valid JSON
