@@ -28,6 +28,8 @@ type TopicConfig struct {
 }
 
 // EnsureTopics creates the specified topics if they do not exist.
+// After creating topics it polls Kafka metadata until every topic is visible
+// (up to 5 retries × 300 ms), so callers can publish immediately after.
 func EnsureTopics(ctx context.Context, brokers string, topicNames []string, cfg TopicConfig) error {
 	if len(topicNames) == 0 {
 		return nil
@@ -65,8 +67,32 @@ func EnsureTopics(ctx context.Context, brokers string, topicNames []string, cfg 
 		return fmt.Errorf("failed to create topics: %w", err)
 	}
 
+	// Poll until every requested topic appears in broker metadata.
+	// Kafka may take a brief moment to make a freshly-created topic
+	// available for producers, so we retry to avoid "Unknown Topic Or
+	// Partition" errors on the very first publish.
+	const maxRetries = 5
+	const retryDelay = 300 * time.Millisecond
+	for _, topicName := range topicNames {
+		if strings.TrimSpace(topicName) == "" {
+			continue
+		}
+		for i := 0; i < maxRetries; i++ {
+			partitions, pErr := conn.ReadPartitions(topicName)
+			if pErr == nil && len(partitions) > 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(retryDelay):
+			}
+		}
+	}
+
 	return nil
 }
+
 
 // Producer defines methods for publishing messages to Kafka.
 type Producer interface {

@@ -112,8 +112,10 @@ func (u *schedulerUseCase) RegisterWorker(ctx context.Context, input RegisterWor
 		topicCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 
+		// Use 3 partitions so multiple workers sharing the same consumer
+		// group can each hold a partition and receive messages concurrently.
 		if err := kafka.EnsureTopics(topicCtx, u.kafkaBrokers, capabilityTopics, kafka.TopicConfig{
-			NumPartitions:     1,
+			NumPartitions:     3,
 			ReplicationFactor: 1,
 		}); err != nil {
 			u.logger.Warn("Failed to ensure Kafka topics for capabilities", "error", err, "topics", capabilityTopics)
@@ -249,7 +251,7 @@ func (u *schedulerUseCase) DispatchJob(ctx context.Context, job models.Job) erro
 		defer cancel()
 
 		if err := kafka.EnsureTopics(topicCtx, u.kafkaBrokers, []string{topic}, kafka.TopicConfig{
-			NumPartitions:     1,
+			NumPartitions:     3,
 			ReplicationFactor: 1,
 		}); err != nil {
 			u.logger.Warn("Failed to ensure Kafka topic before dispatch", "topic", topic, "error", err)
