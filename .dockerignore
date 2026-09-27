@@ -1,0 +1,12 @@
+.git
+.gitignore
+.ai/
+.guide/
+local.env
+*.env
+*.md
+Dockerfile
+.dockerignore
+.vscode/
+*.test
+*.out

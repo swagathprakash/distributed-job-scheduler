@@ -29,7 +29,7 @@ func getEnv(key, defaultVal string) string {
 }
 
 func main() {
-	defaultBrokers := getEnv("KAFKA_BROKERS", "localhost:9092")
+	defaultBrokers := getEnv("KAFKA_BROKERS", "localhost:9094")
 	defaultTopic := getEnv("JOB_SUBMISSION_TOPIC", "job-submissions")
 
 	brokersFlag := flag.String("brokers", defaultBrokers, "Kafka brokers separated by commas")

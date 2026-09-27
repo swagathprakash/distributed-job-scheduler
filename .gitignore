@@ -1,3 +1,4 @@
 .vscode/
 .ai/
-local.env
+.guide/
+*.env

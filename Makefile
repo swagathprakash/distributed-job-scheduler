@@ -49,6 +49,9 @@ proto:
 run-scheduler:
 	go run cmd/scheduler/main.go
 
+build-scheduler:
+	docker build -t scheduler:local .
+
 run-worker:
 	go run cmd/worker/main.go
 
