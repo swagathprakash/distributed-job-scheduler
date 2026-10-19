@@ -111,7 +111,8 @@ pipeline {
                                     echo "=== Starting updated scheduler container ==="
                                     docker run -d \
                                         --name scheduler \
-                                        --network host \
+                                        --network scheduler_default \
+                                        -p 50051:50051 \
                                         --restart unless-stopped \
                                         --env-file ${DEPLOY_DIR}/scheduler.env \
                                         --log-driver awslogs \
