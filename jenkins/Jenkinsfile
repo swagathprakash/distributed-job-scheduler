@@ -67,6 +67,7 @@ pipeline {
         stage('Deploy to EC2') {
             steps {
                 withCredentials([
+                    file(credentialsId: 'scheduler-env', variable: 'SCHEDULER_ENV_FILE'),
                     sshUserPrivateKey(
                         credentialsId: "${EC2_SSH_CREDENTIAL}",
                         keyFileVariable: 'SSH_KEY'
@@ -81,11 +82,11 @@ pipeline {
                     script {
                         echo "=== Deploying to EC2 Host: ${EC2_HOST} ==="
 
-                        // Copy latest scheduler.env to EC2
+                        // Copy latest scheduler.env from jenkins credentials to EC2
                         sh """
                             scp -i \$SSH_KEY \
                                 -o StrictHostKeyChecking=no \
-                                scheduler.env \
+                                \$SCHEDULER_ENV_FILE \
                                 ${EC2_USER}@${EC2_HOST}:${DEPLOY_DIR}/scheduler.env
                         """
 
