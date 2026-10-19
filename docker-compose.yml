@@ -63,9 +63,25 @@ services:
     networks:
       - scheduler-network
 
+  jenkins:
+    build:
+      context: ./jenkins
+      dockerfile: Dockerfile
+    container_name: scheduler-jenkins
+    restart: unless-stopped
+    privileged: true
+    user: root
+    ports:
+      - "8080:8080"    # Jenkins Web UI
+      - "50000:50000"  # Jenkins agent connection port
+    volumes:
+      - jenkins_home:/var/jenkins_home
+      - /var/run/docker.sock:/var/run/docker.sock  # Build images on host Docker
+
 volumes:
   postgres_data:
   kafka_data:
+  jenkins_home:
 
 networks:
   scheduler-network:

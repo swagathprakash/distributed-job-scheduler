@@ -1,0 +1,147 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION         = 'us-east-1'
+        AWS_ACCOUNT_ID     = credentials('aws-account-id')
+        ECR_REPO           = 'distributed-scheduler'
+        ECR_REGISTRY       = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+        IMAGE_TAG          = "${env.GIT_COMMIT?.take(7) ?: 'manual'}-${env.BUILD_NUMBER}"
+        IMAGE_NAME         = "${ECR_REGISTRY}/${ECR_REPO}:${IMAGE_TAG}"
+        EC2_SSH_CREDENTIAL = 'ec2-ssh-key'
+        EC2_HOST           = credentials('ec2-host-ip')
+        EC2_USER           = 'ec2-user'
+        DEPLOY_DIR         = '/home/ec2-user/scheduler'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                echo "=== Checking out commit: ${env.GIT_COMMIT} ==="
+                echo "Branch: ${env.GIT_BRANCH}"
+            }
+        }
+
+        stage('Validate') {
+            steps {
+                echo '=== Running Go format and vet checks ==='
+                sh 'go fmt ./...'
+                sh 'go vet ./...'
+                echo 'Validation passed successfully.'
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                echo "=== Building Scheduler Docker image: ${IMAGE_NAME} ==="
+                sh "docker build -t ${IMAGE_NAME} -t ${ECR_REGISTRY}/${ECR_REPO}:latest ."
+                sh "docker images | grep ${ECR_REPO}"
+            }
+        }
+
+        stage('Push to ECR') {
+            steps {
+                withCredentials([
+                    [
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-credentials',
+                        accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                        secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+                    ]
+                ]) {
+                    script {
+                        echo '=== Authenticating to Amazon ECR ==='
+                        sh """
+                            aws ecr get-login-password --region ${AWS_REGION} | \
+                            docker login --username AWS --password-stdin ${ECR_REGISTRY}
+                        """
+                        echo "=== Pushing image: ${IMAGE_NAME} ==="
+                        sh "docker push ${IMAGE_NAME}"
+                        sh "docker push ${ECR_REGISTRY}/${ECR_REPO}:latest"
+                        echo 'Image pushed to ECR successfully.'
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to EC2') {
+            steps {
+                withCredentials([
+                    sshUserPrivateKey(
+                        credentialsId: "${EC2_SSH_CREDENTIAL}",
+                        keyFileVariable: 'SSH_KEY'
+                    ),
+                    [
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-credentials',
+                        accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                        secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+                    ]
+                ]) {
+                    script {
+                        echo "=== Deploying to EC2 Host: ${EC2_HOST} ==="
+
+                        // Copy latest scheduler.env to EC2
+                        sh """
+                            scp -i \$SSH_KEY \
+                                -o StrictHostKeyChecking=no \
+                                scheduler.env \
+                                ${EC2_USER}@${EC2_HOST}:${DEPLOY_DIR}/scheduler.env
+                        """
+
+                        // SSH into EC2, authenticate to ECR, pull image, and restart container
+                        sh """
+                            ssh -i \$SSH_KEY \
+                                -o StrictHostKeyChecking=no \
+                                ${EC2_USER}@${EC2_HOST} '
+                                    set -e
+
+                                    echo "=== Logging into ECR on EC2 ==="
+                                    aws ecr get-login-password --region ${AWS_REGION} | \
+                                    docker login --username AWS --password-stdin ${ECR_REGISTRY}
+
+                                    echo "=== Pulling image: ${IMAGE_NAME} ==="
+                                    docker pull ${IMAGE_NAME}
+
+                                    echo "=== Stopping previous scheduler container ==="
+                                    docker stop scheduler || true
+                                    docker rm scheduler || true
+
+                                    echo "=== Starting updated scheduler container ==="
+                                    docker run -d \
+                                        --name scheduler \
+                                        --network host \
+                                        --restart unless-stopped \
+                                        --env-file ${DEPLOY_DIR}/scheduler.env \
+                                        --log-driver awslogs \
+                                        --log-opt awslogs-region=${AWS_REGION} \
+                                        --log-opt awslogs-group=/scheduler/app \
+                                        --log-opt awslogs-stream=${IMAGE_TAG} \
+                                        ${IMAGE_NAME}
+
+                                    echo "=== Verifying container health ==="
+                                    sleep 3
+                                    docker ps | grep scheduler
+                                    docker logs scheduler --tail 20
+                                '
+                        """
+                        echo '=== Remote deployment to EC2 completed successfully! ==='
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            echo "Pipeline finished with status: ${currentBuild.currentResult}"
+            sh "docker rmi ${IMAGE_NAME} || true"
+        }
+        success {
+            echo "🎉 Build ${env.BUILD_NUMBER} successfully deployed to AWS EC2!"
+        }
+        failure {
+            echo "❌ Build ${env.BUILD_NUMBER} failed. Review console logs above."
+        }
+    }
+}
