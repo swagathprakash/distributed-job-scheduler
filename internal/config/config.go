@@ -8,6 +8,7 @@ import (
 // SchedulerConfig holds configuration settings for the scheduler service.
 type SchedulerConfig struct {
 	GRPCPort           int
+	HTTPPort           int
 	KafkaBrokers       string
 	JobSubmissionTopic string
 	JobResultTopic     string
@@ -20,20 +21,21 @@ type SchedulerConfig struct {
 
 // WorkerConfig holds configuration settings for the worker service.
 type WorkerConfig struct {
-	WorkerID           string
-	SchedulerTarget    string
-	KafkaBrokers       string
-	JobResultTopic     string
-	Capabilities       string
-	Concurrency        int
-	LogLevel           string
-	LogFormat          string
+	WorkerID        string
+	SchedulerTarget string
+	KafkaBrokers    string
+	JobResultTopic  string
+	Capabilities    string
+	Concurrency     int
+	LogLevel        string
+	LogFormat       string
 }
 
 // LoadSchedulerConfig loads scheduler configuration from environment variables with defaults.
 func LoadSchedulerConfig() *SchedulerConfig {
 	return &SchedulerConfig{
 		GRPCPort:           getEnvAsInt("SCHEDULER_GRPC_PORT", 50051),
+		HTTPPort:           getEnvAsInt("SCHEDULER_HTTP_PORT", 8081),
 		KafkaBrokers:       getEnv("KAFKA_BROKERS", "localhost:9092"),
 		JobSubmissionTopic: getEnv("JOB_SUBMISSION_TOPIC", "job-submissions"),
 		JobResultTopic:     getEnv("JOB_RESULT_TOPIC", "job-results"),

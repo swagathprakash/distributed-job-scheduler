@@ -93,6 +93,32 @@ func EnsureTopics(ctx context.Context, brokers string, topicNames []string, cfg 
 	return nil
 }
 
+// Ping checks whether at least one Kafka broker can be reached.
+func Ping(ctx context.Context, brokers string) error {
+	brokerList := strings.Split(brokers, ",")
+	if len(brokerList) == 0 || strings.TrimSpace(brokerList[0]) == "" {
+		return errors.New("no kafka brokers provided")
+	}
+
+	var lastErr error
+	for _, broker := range brokerList {
+		addr := strings.TrimSpace(broker)
+		if addr == "" {
+			continue
+		}
+		conn, err := kafka.DialContext(ctx, "tcp", addr)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		lastErr = err
+	}
+
+	if lastErr != nil {
+		return fmt.Errorf("failed to reach kafka brokers: %w", lastErr)
+	}
+	return errors.New("no valid kafka broker address found")
+}
 
 // Producer defines methods for publishing messages to Kafka.
 type Producer interface {

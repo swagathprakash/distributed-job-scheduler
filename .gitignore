@@ -2,3 +2,4 @@
 .ai/
 .guide/
 *.env
+.context/

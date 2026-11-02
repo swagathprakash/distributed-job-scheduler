@@ -106,4 +106,3 @@ func main() {
 
 	log.Info("Worker stopped successfully.")
 }
-

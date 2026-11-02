@@ -33,6 +33,7 @@ type DB interface {
 	Ping(ctx context.Context) error
 	ExecTx(ctx context.Context, fn func(tx *sql.Tx) error) error
 	Close() error
+	Stats() sql.DBStats
 }
 
 // db wraps *sql.DB and implements the DB interface.

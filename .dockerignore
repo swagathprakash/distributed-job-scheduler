@@ -10,3 +10,4 @@ Dockerfile
 .vscode/
 *.test
 *.out
+.context/

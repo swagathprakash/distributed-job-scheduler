@@ -12,6 +12,7 @@ import (
 	"github.com/swagathprakash/distributed-job-scheduler/internal/db"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/grpc/server"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/handlers"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/httpserver"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/kafka"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/repository"
@@ -20,6 +21,7 @@ import (
 )
 
 func main() {
+	startTime := time.Now().UTC()
 	cfg := config.LoadSchedulerConfig()
 
 	log := logger.New(logger.Config{
@@ -29,6 +31,7 @@ func main() {
 
 	log.Info("Starting Scheduler service...",
 		"grpc_port", cfg.GRPCPort,
+		"http_port", cfg.HTTPPort,
 		"kafka_brokers", cfg.KafkaBrokers,
 		"retry_enabled", cfg.RetryEnabled,
 		"max_retry_attempts", cfg.MaxRetryAttempts,
@@ -106,7 +109,22 @@ func main() {
 		os.Exit(1)
 	}
 
-	// 5. Initialize Job Submission Kafka Consumer
+	// 5. Initialize HTTP Status Server
+	httpServer, err := httpserver.New(httpserver.Config{
+		Port:         cfg.HTTPPort,
+		DB:           dbConn,
+		KafkaBrokers: cfg.KafkaBrokers,
+		Registry:     inMemoryRegistry,
+		Config:       cfg,
+		Logger:       log,
+		StartTime:    startTime,
+	})
+	if err != nil {
+		log.Error("Failed to initialize HTTP status server", "error", err)
+		os.Exit(1)
+	}
+
+	// 6. Initialize Job Submission Kafka Consumer
 	submissionConsumer := consumer.NewSubmissionConsumer(consumer.SubmissionConsumerConfig{
 		Brokers:          cfg.KafkaBrokers,
 		Topic:            cfg.JobSubmissionTopic,
@@ -115,7 +133,7 @@ func main() {
 		Logger:           log,
 	})
 
-	// 6. Initialize Job Result Kafka Consumer
+	// 7. Initialize Job Result Kafka Consumer
 	resultConsumer := consumer.NewResultConsumer(consumer.ResultConsumerConfig{
 		Brokers:          cfg.KafkaBrokers,
 		Topic:            cfg.JobResultTopic,
@@ -128,6 +146,13 @@ func main() {
 	go func() {
 		if err := grpcServer.Start(); err != nil {
 			log.Error("gRPC server encountered an error", "error", err)
+		}
+	}()
+
+	// Start HTTP status server in background
+	go func() {
+		if err := httpServer.Start(); err != nil {
+			log.Error("HTTP status server encountered an error", "error", err)
 		}
 	}()
 
@@ -150,6 +175,13 @@ func main() {
 
 	// Stop components
 	grpcServer.Stop()
+
+	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelHTTP()
+	if err := httpServer.Stop(httpShutdownCtx); err != nil {
+		log.Warn("Error stopping HTTP status server", "error", err)
+	}
+
 	if err := submissionConsumer.Close(); err != nil {
 		log.Warn("Error closing submission consumer", "error", err)
 	}
@@ -166,4 +198,3 @@ func main() {
 	<-shutdownCtx.Done()
 	log.Info("Scheduler stopped successfully.")
 }
-

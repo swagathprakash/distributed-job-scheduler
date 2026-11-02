@@ -19,6 +19,6 @@ WORKDIR /app
 COPY --from=builder /scheduler /app/scheduler
 RUN chown scheduler:scheduler /app/scheduler
 USER scheduler
-EXPOSE 50051
+EXPOSE 50051 8081
 
 ENTRYPOINT ["/app/scheduler"]

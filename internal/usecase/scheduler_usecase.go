@@ -323,14 +323,14 @@ func (u *schedulerUseCase) DispatchJob(ctx context.Context, job models.Job) erro
 // 1. Validates the result message contract.
 // 2. Correlates the result with the stored job in PostgreSQL.
 // 3. Handles successful execution or failed-job transition with retry logic:
-//    - If SUCCEEDED: updates DB status to SUCCEEDED with worker_id and attempt.
-//    - If FAILED and retry is enabled and attempt < MaxAttempts:
-//        - Logs retry decision.
-//        - Returns job to PENDING in PostgreSQL.
-//        - Re-dispatches job via DispatchJob (which increments attempt to attempt+1 and updates DB to ASSIGNED).
-//    - If FAILED and retry is disabled or attempt >= MaxAttempts:
-//        - Logs terminal failure decision.
-//        - Marks job as permanently FAILED in PostgreSQL.
+//   - If SUCCEEDED: updates DB status to SUCCEEDED with worker_id and attempt.
+//   - If FAILED and retry is enabled and attempt < MaxAttempts:
+//   - Logs retry decision.
+//   - Returns job to PENDING in PostgreSQL.
+//   - Re-dispatches job via DispatchJob (which increments attempt to attempt+1 and updates DB to ASSIGNED).
+//   - If FAILED and retry is disabled or attempt >= MaxAttempts:
+//   - Logs terminal failure decision.
+//   - Marks job as permanently FAILED in PostgreSQL.
 func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobResultMessage) error {
 	if err := msg.Validate(); err != nil {
 		return fmt.Errorf("invalid job result message: %w", err)
