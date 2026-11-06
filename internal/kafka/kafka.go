@@ -123,6 +123,7 @@ func Ping(ctx context.Context, brokers string) error {
 // Producer defines methods for publishing messages to Kafka.
 type Producer interface {
 	Publish(ctx context.Context, topic, key string, payload any) error
+	PublishRaw(ctx context.Context, topic, key string, payload []byte) error
 	Close() error
 }
 
@@ -159,6 +160,18 @@ func (p *producer) Publish(ctx context.Context, topic, key string, payload any) 
 		Topic: topic,
 		Key:   []byte(key),
 		Value: data,
+		Time:  time.Now().UTC(),
+	}
+
+	return p.writer.WriteMessages(ctx, msg)
+}
+
+// PublishRaw sends raw payload bytes directly without re-marshalling to JSON.
+func (p *producer) PublishRaw(ctx context.Context, topic, key string, payload []byte) error {
+	msg := kafka.Message{
+		Topic: topic,
+		Key:   []byte(key),
+		Value: payload,
 		Time:  time.Now().UTC(),
 	}
 

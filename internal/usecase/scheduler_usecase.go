@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
@@ -45,6 +44,7 @@ type schedulerUseCase struct {
 	jobRepo        repository.JobRepository
 	workerRepo     repository.WorkerRepository
 	capabilityRepo repository.CapabilityRepository
+	outboxRepo     repository.OutboxRepository
 	registry       worker_registry.Registry
 	kafkaBrokers   string
 	producer       kafka.Producer
@@ -58,6 +58,7 @@ type UseCaseConfig struct {
 	JobRepo        repository.JobRepository
 	WorkerRepo     repository.WorkerRepository
 	CapabilityRepo repository.CapabilityRepository
+	OutboxRepo     repository.OutboxRepository
 	Registry       worker_registry.Registry
 	KafkaBrokers   string
 	Producer       kafka.Producer
@@ -82,6 +83,7 @@ func NewSchedulerUseCase(cfg UseCaseConfig) SchedulerUseCase {
 		jobRepo:        cfg.JobRepo,
 		workerRepo:     cfg.WorkerRepo,
 		capabilityRepo: cfg.CapabilityRepo,
+		outboxRepo:     cfg.OutboxRepo,
 		registry:       cfg.Registry,
 		kafkaBrokers:   cfg.KafkaBrokers,
 		producer:       producer,
@@ -261,24 +263,6 @@ func (u *schedulerUseCase) DispatchJob(ctx context.Context, job models.Job) erro
 	nextAttempt := job.Attempt + 1
 	assignedAt := time.Now().UTC()
 
-	// Dual-write step 1: Update PostgreSQL state to ASSIGNED with incremented attempt
-	if err := u.jobRepo.UpdateJobStatus(ctx, nil, job.JobID, "ASSIGNED", nextAttempt, nil); err != nil {
-		u.logger.Error("Failed to update job state to ASSIGNED in database",
-			"job_id", job.JobID,
-			"attempt", nextAttempt,
-			"error", err,
-		)
-		return fmt.Errorf("failed to update job status: %w", err)
-	}
-
-	u.logger.Info("Job state updated to ASSIGNED in PostgreSQL",
-		"job_id", job.JobID,
-		"job_type", job.JobType,
-		"attempt", nextAttempt,
-		"status", "ASSIGNED",
-	)
-
-	// Dual-write step 2: Publish JobAssignmentMessage to Kafka capability topic
 	assignment := kafka.JobAssignmentMessage{
 		JobID:      job.JobID,
 		JobType:    job.JobType,
@@ -292,28 +276,42 @@ func (u *schedulerUseCase) DispatchJob(ctx context.Context, job models.Job) erro
 		return fmt.Errorf("invalid assignment message: %w", err)
 	}
 
-	if u.producer == nil {
-		u.logger.Error("Kafka producer is not configured; cannot publish job assignment", "job_id", job.JobID)
-		return errors.New("kafka producer is not initialized")
+	assignmentBytes, err := json.Marshal(assignment)
+	if err != nil {
+		return fmt.Errorf("failed to marshal assignment for outbox: %w", err)
 	}
 
-	if err := u.producer.Publish(ctx, topic, job.JobID, assignment); err != nil {
-		u.logger.Error("Failed to publish job assignment to Kafka capability topic",
+	// Execute BOTH the job status update AND the outbox insert in one atomic DB transaction.
+	// If either fails, the whole transaction rolls back — no partial state ever.
+	err = u.db.ExecTx(ctx, func(tx *sql.Tx) error {
+		// Step 1: Update job status to ASSIGNED in the transaction
+		if err := u.jobRepo.UpdateJobStatus(ctx, tx, job.JobID, "ASSIGNED", nextAttempt, nil); err != nil {
+			return fmt.Errorf("failed to update job status to ASSIGNED: %w", err)
+		}
+
+		// Step 2: Write Kafka message payload to outbox table in the SAME transaction
+		// This row will be picked up by the OutboxPublisher and sent to Kafka asynchronously.
+		if u.outboxRepo != nil {
+			if err := u.outboxRepo.CreateEvent(ctx, tx, "job", job.JobID, topic, assignmentBytes); err != nil {
+				return fmt.Errorf("failed to insert outbox event: %w", err)
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		u.logger.Error("Atomic dispatch transaction failed; no state was changed",
 			"job_id", job.JobID,
-			"job_type", job.JobType,
-			"topic", topic,
-			"attempt", nextAttempt,
 			"error", err,
 		)
-		return fmt.Errorf("failed to publish job assignment to %s: %w", topic, err)
+		return err
 	}
 
-	u.logger.Info("Successfully dispatched job assignment to Kafka capability topic",
+	u.logger.Info("Dispatch transaction committed: job ASSIGNED and outbox event queued",
 		"job_id", job.JobID,
 		"job_type", job.JobType,
 		"topic", topic,
 		"attempt", nextAttempt,
-		"assigned_at", assignedAt,
 	)
 
 	return nil

@@ -15,6 +15,7 @@ import (
 	"github.com/swagathprakash/distributed-job-scheduler/internal/httpserver"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/kafka"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/outbox"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/repository"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/usecase"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/worker_registry"
@@ -76,6 +77,7 @@ func main() {
 	jobRepo := repository.NewJobRepository(dbConn)
 	workerRepo := repository.NewWorkerRepository(dbConn)
 	capabilityRepo := repository.NewCapabilityRepository(dbConn)
+	outboxRepo := repository.NewOutboxRepository(dbConn)
 	inMemoryRegistry := worker_registry.NewRegistry()
 
 	schedulerUseCase := usecase.NewSchedulerUseCase(usecase.UseCaseConfig{
@@ -83,6 +85,7 @@ func main() {
 		JobRepo:        jobRepo,
 		WorkerRepo:     workerRepo,
 		CapabilityRepo: capabilityRepo,
+		OutboxRepo:     outboxRepo,
 		Registry:       inMemoryRegistry,
 		KafkaBrokers:   cfg.KafkaBrokers,
 		Producer:       producer,
@@ -142,6 +145,15 @@ func main() {
 		Logger:           log,
 	})
 
+	// 8. Initialize Outbox Publisher
+	outboxPublisher := outbox.NewPublisher(outbox.PublisherConfig{
+		OutboxRepo:   outboxRepo,
+		Producer:     producer,
+		Logger:       log,
+		PollInterval: 2 * time.Second,
+		BatchSize:    50,
+	})
+
 	// Start gRPC server in background
 	go func() {
 		if err := grpcServer.Start(); err != nil {
@@ -169,6 +181,10 @@ func main() {
 			log.Error("Job result consumer encountered an error", "error", err)
 		}
 	}()
+
+	// Start outbox publisher loop in background
+	go outboxPublisher.Start(ctx)
+	log.Info("Outbox publisher goroutine started", "poll_interval", "2s")
 
 	<-ctx.Done()
 	log.Info("Shutdown signal received, shutting down scheduler gracefully...")
