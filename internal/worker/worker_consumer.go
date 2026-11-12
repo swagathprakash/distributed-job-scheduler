@@ -12,6 +12,7 @@ import (
 	"github.com/segmentio/kafka-go"
 	schedulerKafka "github.com/swagathprakash/distributed-job-scheduler/internal/kafka"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/resilience"
 )
 
 // ConsumerManagerConfig holds dependencies and configuration for capability consumers.
@@ -137,6 +138,13 @@ func (m *ConsumerManager) runConsumer(ctx context.Context, c *capabilityConsumer
 		"group", c.groupID,
 	)
 
+	backoff := resilience.NewExponentialBackoff(resilience.RetryConfig{
+		InitialInterval:     500 * time.Millisecond,
+		MaxInterval:         30 * time.Second,
+		Multiplier:          1.5,
+		RandomizationFactor: 0.1,
+	})
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -149,18 +157,21 @@ func (m *ConsumerManager) runConsumer(ctx context.Context, c *capabilityConsumer
 			if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 				return
 			}
-			m.logger.Error("Error fetching message from capability topic",
+			delay := backoff.NextBackoff()
+			m.logger.Error("Failed to fetch message from Kafka; backing off",
 				"capability", c.capability,
 				"topic", c.topic,
 				"error", err,
+				"next_retry_backoff", delay.String(),
 			)
-			select {
-			case <-ctx.Done():
+			if sleepErr := backoff.Sleep(ctx, delay); sleepErr != nil {
 				return
-			case <-time.After(500 * time.Millisecond):
-				continue
 			}
+			continue
 		}
+
+		// Reset backoff on successful message fetch
+		backoff.Reset()
 
 		var assignment schedulerKafka.JobAssignmentMessage
 		if err := json.Unmarshal(msg.Value, &assignment); err != nil {
@@ -170,7 +181,13 @@ func (m *ConsumerManager) runConsumer(ctx context.Context, c *capabilityConsumer
 				"payload", string(msg.Value),
 			)
 			// Commit malformed message to avoid poisoning the partition
-			if commitErr := c.consumer.CommitMessages(ctx, msg); commitErr != nil {
+			commitErr := resilience.Retry(ctx, resilience.RetryConfig{
+				MaxAttempts:     3,
+				InitialInterval: 100 * time.Millisecond,
+			}, func(rCtx context.Context) error {
+				return c.consumer.CommitMessages(rCtx, msg)
+			})
+			if commitErr != nil {
 				m.logger.Warn("Failed to commit offset for malformed assignment", "error", commitErr)
 			}
 			continue
@@ -178,7 +195,13 @@ func (m *ConsumerManager) runConsumer(ctx context.Context, c *capabilityConsumer
 
 		if err := assignment.Validate(); err != nil {
 			m.logger.Error("Invalid job assignment received", "error", err, "job_id", assignment.JobID)
-			if commitErr := c.consumer.CommitMessages(ctx, msg); commitErr != nil {
+			commitErr := resilience.Retry(ctx, resilience.RetryConfig{
+				MaxAttempts:     3,
+				InitialInterval: 100 * time.Millisecond,
+			}, func(rCtx context.Context) error {
+				return c.consumer.CommitMessages(rCtx, msg)
+			})
+			if commitErr != nil {
 				m.logger.Warn("Failed to commit offset for invalid assignment", "error", commitErr)
 			}
 			continue
@@ -300,11 +323,19 @@ func (m *ConsumerManager) executeMockJob(ctx context.Context, consumer scheduler
 		defer cancelPublish()
 
 		if err := m.producer.Publish(publishCtx, m.resultTopic, job.JobID, resultMsg); err != nil {
-			m.logger.Error("Failed to publish job result to Kafka",
-				"job_id", job.JobID,
-				"topic", m.resultTopic,
-				"error", err,
-			)
+			if errors.Is(err, resilience.ErrCircuitOpen) {
+				m.logger.Warn("Circuit breaker is OPEN; failed to publish job result to Kafka",
+					"job_id", job.JobID,
+					"topic", m.resultTopic,
+					"error", err,
+				)
+			} else {
+				m.logger.Error("Failed to publish job result to Kafka",
+					"job_id", job.JobID,
+					"topic", m.resultTopic,
+					"error", err,
+				)
+			}
 		} else {
 			m.logger.Info("Successfully published job result to Kafka",
 				"job_id", job.JobID,
@@ -318,12 +349,18 @@ func (m *ConsumerManager) executeMockJob(ctx context.Context, consumer scheduler
 		m.logger.Warn("Kafka producer is not configured on worker; skipping result publication", "job_id", job.JobID)
 	}
 
-	// Commit message offset
+	// Commit message offset with retry
 	commitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := consumer.CommitMessages(commitCtx, msg); err != nil {
-		m.logger.Error("Failed to commit message after job execution", "job_id", job.JobID, "error", err)
+	commitErr := resilience.Retry(commitCtx, resilience.RetryConfig{
+		MaxAttempts:     3,
+		InitialInterval: 100 * time.Millisecond,
+	}, func(rCtx context.Context) error {
+		return consumer.CommitMessages(rCtx, msg)
+	})
+	if commitErr != nil {
+		m.logger.Error("Failed to commit message after job execution", "job_id", job.JobID, "error", commitErr)
 	}
 }
 

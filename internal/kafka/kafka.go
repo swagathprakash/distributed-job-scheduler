@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/segmentio/kafka-go"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/resilience"
 )
 
 // Topic naming convention helper for capabilities.
@@ -124,16 +125,23 @@ func Ping(ctx context.Context, brokers string) error {
 type Producer interface {
 	Publish(ctx context.Context, topic, key string, payload any) error
 	PublishRaw(ctx context.Context, topic, key string, payload []byte) error
+	CircuitBreaker() *resilience.CircuitBreaker
 	Close() error
 }
 
 // producer wraps kafka.Writer for publishing messages and implements Producer.
 type producer struct {
 	writer *kafka.Writer
+	cb     *resilience.CircuitBreaker
 }
 
-// NewProducer creates a new kafka.Writer wrapper.
+// NewProducer creates a new kafka.Writer wrapper with an integrated circuit breaker.
 func NewProducer(brokers string) Producer {
+	return NewProducerWithCircuitBreaker(brokers, nil)
+}
+
+// NewProducerWithCircuitBreaker creates a new Producer with a custom or default circuit breaker.
+func NewProducerWithCircuitBreaker(brokers string, cb *resilience.CircuitBreaker) Producer {
 	brokerList := strings.Split(brokers, ",")
 	for i := range brokerList {
 		brokerList[i] = strings.TrimSpace(brokerList[i])
@@ -146,10 +154,27 @@ func NewProducer(brokers string) Producer {
 		Async:        false,
 	}
 
-	return &producer{writer: writer}
+	if cb == nil {
+		cb = resilience.NewCircuitBreaker(resilience.CircuitBreakerConfig{
+			Name:             "kafka-producer",
+			FailureThreshold: 5,
+			SuccessThreshold: 1,
+			OpenTimeout:      10 * time.Second,
+		})
+	}
+
+	return &producer{
+		writer: writer,
+		cb:     cb,
+	}
 }
 
-// Publish sends a JSON-serializable message with a key and optional topic override.
+// CircuitBreaker returns the underlying circuit breaker.
+func (p *producer) CircuitBreaker() *resilience.CircuitBreaker {
+	return p.cb
+}
+
+// Publish sends a JSON-serializable message with circuit breaker and retry protection.
 func (p *producer) Publish(ctx context.Context, topic, key string, payload any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -163,10 +188,19 @@ func (p *producer) Publish(ctx context.Context, topic, key string, payload any) 
 		Time:  time.Now().UTC(),
 	}
 
-	return p.writer.WriteMessages(ctx, msg)
+	return p.cb.Execute(ctx, func(opCtx context.Context) error {
+		return resilience.Retry(opCtx, resilience.RetryConfig{
+			MaxAttempts:     2,
+			InitialInterval: 100 * time.Millisecond,
+			MaxInterval:     500 * time.Millisecond,
+			Multiplier:      2.0,
+		}, func(rCtx context.Context) error {
+			return p.writer.WriteMessages(rCtx, msg)
+		})
+	})
 }
 
-// PublishRaw sends raw payload bytes directly without re-marshalling to JSON.
+// PublishRaw sends raw payload bytes directly with circuit breaker and retry protection.
 func (p *producer) PublishRaw(ctx context.Context, topic, key string, payload []byte) error {
 	msg := kafka.Message{
 		Topic: topic,
@@ -175,7 +209,16 @@ func (p *producer) PublishRaw(ctx context.Context, topic, key string, payload []
 		Time:  time.Now().UTC(),
 	}
 
-	return p.writer.WriteMessages(ctx, msg)
+	return p.cb.Execute(ctx, func(opCtx context.Context) error {
+		return resilience.Retry(opCtx, resilience.RetryConfig{
+			MaxAttempts:     2,
+			InitialInterval: 100 * time.Millisecond,
+			MaxInterval:     500 * time.Millisecond,
+			Multiplier:      2.0,
+		}, func(rCtx context.Context) error {
+			return p.writer.WriteMessages(rCtx, msg)
+		})
+	})
 }
 
 // Close closes the producer writer.

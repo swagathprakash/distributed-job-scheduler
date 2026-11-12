@@ -11,6 +11,7 @@ import (
 	"github.com/swagathprakash/distributed-job-scheduler/internal/config"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/grpc/client"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/resilience"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/worker"
 	pb "github.com/swagathprakash/distributed-job-scheduler/proto"
 )
@@ -54,22 +55,32 @@ func main() {
 		hostname = cfg.WorkerID
 	}
 
-	// 3. Register worker with scheduler
-	regCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	// 3. Register worker with scheduler (using retry with backoff)
+	var resp *pb.RegisterWorkerResponse
+	err = resilience.Retry(ctx, resilience.RetryConfig{
+		MaxAttempts:     5,
+		InitialInterval: 1 * time.Second,
+		MaxInterval:     5 * time.Second,
+		Multiplier:      1.5,
+	}, func(rCtx context.Context) error {
+		regCtx, cancel := context.WithTimeout(rCtx, 5*time.Second)
+		defer cancel()
 
-	resp, err := grpcClient.RegisterWorker(regCtx, &pb.RegisterWorkerRequest{
-		WorkerId:     cfg.WorkerID,
-		Hostname:     hostname,
-		Capabilities: capabilities,
-		Concurrency:  int32(cfg.Concurrency),
-		Version:      "v1.0.0",
-		Metadata: map[string]string{
-			"environment": "local",
-		},
+		var regErr error
+		resp, regErr = grpcClient.RegisterWorker(regCtx, &pb.RegisterWorkerRequest{
+			WorkerId:     cfg.WorkerID,
+			Hostname:     hostname,
+			Capabilities: capabilities,
+			Concurrency:  int32(cfg.Concurrency),
+			Version:      "v1.0.0",
+			Metadata: map[string]string{
+				"environment": "local",
+			},
+		})
+		return regErr
 	})
 	if err != nil {
-		log.Error("Failed to register worker with scheduler", "error", err)
+		log.Error("Failed to register worker with scheduler after retries", "error", err)
 		os.Exit(1)
 	}
 
@@ -140,18 +151,28 @@ func main() {
 
 				if stream == nil {
 					// Re-register first to ensure ACTIVE status in DB and scheduler registry
-					reRegCtx, cancelReReg := context.WithTimeout(ctx, 3*time.Second)
-					_, _ = grpcClient.RegisterWorker(reRegCtx, &pb.RegisterWorkerRequest{
-						WorkerId:     cfg.WorkerID,
-						Hostname:     hostname,
-						Capabilities: capabilities,
-						Concurrency:  int32(cfg.Concurrency),
-						Version:      "v1.0.0",
-						Metadata: map[string]string{
-							"environment": "local",
-						},
+					reRegErr := resilience.Retry(ctx, resilience.RetryConfig{
+						MaxAttempts:     3,
+						InitialInterval: 500 * time.Millisecond,
+						MaxInterval:     2 * time.Second,
+					}, func(rCtx context.Context) error {
+						reRegCtx, cancelReReg := context.WithTimeout(rCtx, 3*time.Second)
+						defer cancelReReg()
+						_, rErr := grpcClient.RegisterWorker(reRegCtx, &pb.RegisterWorkerRequest{
+							WorkerId:     cfg.WorkerID,
+							Hostname:     hostname,
+							Capabilities: capabilities,
+							Concurrency:  int32(cfg.Concurrency),
+							Version:      "v1.0.0",
+							Metadata: map[string]string{
+								"environment": "local",
+							},
+						})
+						return rErr
 					})
-					cancelReReg()
+					if reRegErr != nil {
+						log.Warn("Failed to re-register worker with scheduler", "error", reRegErr)
+					}
 
 					if err := openStream(); err != nil {
 						log.Warn("Failed to reconnect heartbeat stream", "error", err)
