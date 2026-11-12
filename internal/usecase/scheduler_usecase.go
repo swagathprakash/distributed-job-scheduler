@@ -25,12 +25,25 @@ type RegisterWorkerInput struct {
 	Metadata     map[string]string
 }
 
+// HeartbeatInput holds the domain input parameters for worker heartbeat telemetry.
+type HeartbeatInput struct {
+	WorkerID           string
+	Timestamp          int64
+	ActiveJobIDs       []string
+	MaxConcurrency     int
+	CurrentConcurrency int
+	Status             string
+}
+
 // SchedulerUseCase defines business logic operations for the scheduler.
 type SchedulerUseCase interface {
 	RegisterWorker(ctx context.Context, input RegisterWorkerInput) error
 	ProcessJobSubmission(ctx context.Context, msg kafka.JobSubmissionMessage) error
 	DispatchJob(ctx context.Context, job models.Job) error
 	ProcessJobResult(ctx context.Context, msg kafka.JobResultMessage) error
+	RecordHeartbeat(ctx context.Context, input HeartbeatInput) error
+	MarkWorkerDead(ctx context.Context, workerID string) error
+	ReapStaleWorkers(ctx context.Context, timeout time.Duration) ([]worker_registry.WorkerInfo, error)
 }
 
 // RetryConfig holds parameters for scheduler job retry behavior.
@@ -475,4 +488,58 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 	)
 
 	return nil
+}
+
+// RecordHeartbeat updates the in-memory registry with worker heartbeat telemetry.
+func (u *schedulerUseCase) RecordHeartbeat(ctx context.Context, input HeartbeatInput) error {
+	updated := u.registry.UpdateHeartbeat(
+		input.WorkerID,
+		input.ActiveJobIDs,
+		input.MaxConcurrency,
+		input.CurrentConcurrency,
+		input.Status,
+	)
+	if !updated {
+		u.logger.Debug("Received heartbeat for unregistered worker", "worker_id", input.WorkerID)
+	}
+	return nil
+}
+
+// MarkWorkerDead removes a worker from the in-memory registry and marks it as DEAD in PostgreSQL.
+func (u *schedulerUseCase) MarkWorkerDead(ctx context.Context, workerID string) error {
+	u.registry.RemoveWorker(workerID)
+
+	if err := u.workerRepo.UpdateWorkerStatus(ctx, nil, workerID, "DEAD"); err != nil {
+		u.logger.Error("Failed to mark worker as DEAD in database", "worker_id", workerID, "error", err)
+		return fmt.Errorf("failed to mark worker as DEAD: %w", err)
+	}
+
+	u.logger.Warn("Worker marked dead upon disconnect", "worker_id", workerID)
+	return nil
+}
+
+// ReapStaleWorkers checks for workers exceeding the stale timeout, removes them from the registry,
+// and marks them as DEAD in PostgreSQL.
+func (u *schedulerUseCase) ReapStaleWorkers(ctx context.Context, timeout time.Duration) ([]worker_registry.WorkerInfo, error) {
+	pruned := u.registry.PruneStaleWorkers(timeout)
+	if len(pruned) == 0 {
+		return nil, nil
+	}
+
+	for _, w := range pruned {
+		lastSeenAgo := int(time.Since(w.LastSeen).Seconds())
+		u.logger.Warn("Pruned stale dead worker from registry",
+			"worker_id", w.WorkerID,
+			"last_seen_seconds_ago", lastSeenAgo,
+		)
+
+		if err := u.workerRepo.UpdateWorkerStatus(ctx, nil, w.WorkerID, "DEAD"); err != nil {
+			u.logger.Error("Failed to update status to DEAD for stale worker in database",
+				"worker_id", w.WorkerID,
+				"error", err,
+			)
+		}
+	}
+
+	return pruned, nil
 }

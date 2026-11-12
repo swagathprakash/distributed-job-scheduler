@@ -46,6 +46,8 @@ type ConsumerManager struct {
 	producer              schedulerKafka.Producer
 	sem                   chan struct{}
 	inFlightWg            sync.WaitGroup
+	activeJobsMu          sync.RWMutex
+	activeJobs            map[string]struct{}
 }
 
 // NewConsumerManager creates a new ConsumerManager.
@@ -100,6 +102,7 @@ func NewConsumerManager(cfg ConsumerManagerConfig) *ConsumerManager {
 		consumers:             consumers,
 		producer:              producer,
 		sem:                   make(chan struct{}, concurrency),
+		activeJobs:            make(map[string]struct{}),
 	}
 }
 
@@ -202,6 +205,9 @@ func (m *ConsumerManager) runConsumer(ctx context.Context, c *capabilityConsumer
 
 // executeMockJob executes a mock job, publishes the outcome to job-results, and commits the offset.
 func (m *ConsumerManager) executeMockJob(ctx context.Context, consumer schedulerKafka.Consumer, msg kafka.Message, job schedulerKafka.JobAssignmentMessage) {
+	m.addActiveJob(job.JobID)
+	defer m.removeActiveJob(job.JobID)
+
 	startTime := time.Now().UTC()
 	m.logger.Info("Started executing job",
 		"job_id", job.JobID,
@@ -357,4 +363,28 @@ func (m *ConsumerManager) Stop(timeout time.Duration) error {
 		return fmt.Errorf("errors closing worker resources: %v", closeErrors)
 	}
 	return nil
+}
+
+func (m *ConsumerManager) addActiveJob(jobID string) {
+	m.activeJobsMu.Lock()
+	defer m.activeJobsMu.Unlock()
+	m.activeJobs[jobID] = struct{}{}
+}
+
+func (m *ConsumerManager) removeActiveJob(jobID string) {
+	m.activeJobsMu.Lock()
+	defer m.activeJobsMu.Unlock()
+	delete(m.activeJobs, jobID)
+}
+
+// GetStats returns the currently active job IDs, max concurrency, and current active concurrency count.
+func (m *ConsumerManager) GetStats() (activeJobIDs []string, maxConcurrency int, currentConcurrency int) {
+	m.activeJobsMu.RLock()
+	defer m.activeJobsMu.RUnlock()
+
+	jobIDs := make([]string, 0, len(m.activeJobs))
+	for id := range m.activeJobs {
+		jobIDs = append(jobIDs, id)
+	}
+	return jobIDs, m.concurrency, len(jobIDs)
 }

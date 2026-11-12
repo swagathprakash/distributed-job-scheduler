@@ -2,7 +2,10 @@ package handlers
 
 import (
 	"context"
+	"errors"
+	"io"
 	"strings"
+	"time"
 
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/usecase"
@@ -95,4 +98,46 @@ func (h *schedulerHandler) RegisterWorker(ctx context.Context, req *pb.RegisterW
 		Success: true,
 		Message: "Worker registered successfully",
 	}, nil
+}
+
+// StreamHeartbeat handles a continuous client stream of heartbeats from a worker.
+// When the stream terminates or disconnects, the worker is marked DEAD and removed from the registry.
+func (h *schedulerHandler) StreamHeartbeat(stream pb.WorkerRegistry_StreamHeartbeatServer) error {
+	var workerID string
+	h.logger.Debug("Worker heartbeat stream connected")
+
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			if workerID != "" {
+				h.logger.Warn("Worker heartbeat stream disconnected, marking dead", "worker_id", workerID, "error", err)
+				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if deadErr := h.schedulerUseCase.MarkWorkerDead(bgCtx, workerID); deadErr != nil {
+					h.logger.Error("Failed to mark worker dead on stream disconnect", "worker_id", workerID, "error", deadErr)
+				}
+				cancel()
+			}
+			if errors.Is(err, io.EOF) {
+				return stream.SendAndClose(&pb.HeartbeatResponse{
+					Acknowledged: true,
+					Message:      "Heartbeat stream closed",
+				})
+			}
+			return err
+		}
+
+		workerID = strings.TrimSpace(req.GetWorkerId())
+		if workerID == "" {
+			continue
+		}
+
+		_ = h.schedulerUseCase.RecordHeartbeat(stream.Context(), usecase.HeartbeatInput{
+			WorkerID:           workerID,
+			Timestamp:          req.GetTimestamp(),
+			ActiveJobIDs:       req.GetActiveJobIds(),
+			MaxConcurrency:     int(req.GetMaxConcurrency()),
+			CurrentConcurrency: int(req.GetCurrentConcurrency()),
+			Status:             req.GetStatus(),
+		})
+	}
 }

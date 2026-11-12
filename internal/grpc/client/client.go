@@ -13,6 +13,7 @@ import (
 // Client defines methods to interact with the scheduler gRPC server.
 type Client interface {
 	RegisterWorker(ctx context.Context, req *pb.RegisterWorkerRequest) (*pb.RegisterWorkerResponse, error)
+	StreamHeartbeat(ctx context.Context) (pb.WorkerRegistry_StreamHeartbeatClient, error)
 	Close() error
 }
 
@@ -53,6 +54,15 @@ func (c *grpcClient) RegisterWorker(ctx context.Context, req *pb.RegisterWorkerR
 		return nil, fmt.Errorf("failed to register worker via gRPC: %w", err)
 	}
 	return resp, nil
+}
+
+// StreamHeartbeat opens a client streaming RPC for sending periodic heartbeats.
+func (c *grpcClient) StreamHeartbeat(ctx context.Context) (pb.WorkerRegistry_StreamHeartbeatClient, error) {
+	stream, err := c.client.StreamHeartbeat(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open heartbeat stream via gRPC: %w", err)
+	}
+	return stream, nil
 }
 
 // Close closes the underlying gRPC connection.

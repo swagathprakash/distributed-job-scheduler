@@ -19,7 +19,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	WorkerRegistry_RegisterWorker_FullMethodName = "/scheduler.WorkerRegistry/RegisterWorker"
+	WorkerRegistry_RegisterWorker_FullMethodName  = "/scheduler.WorkerRegistry/RegisterWorker"
+	WorkerRegistry_StreamHeartbeat_FullMethodName = "/scheduler.WorkerRegistry/StreamHeartbeat"
 )
 
 // WorkerRegistryClient is the client API for WorkerRegistry service.
@@ -27,6 +28,7 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type WorkerRegistryClient interface {
 	RegisterWorker(ctx context.Context, in *RegisterWorkerRequest, opts ...grpc.CallOption) (*RegisterWorkerResponse, error)
+	StreamHeartbeat(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[HeartbeatRequest, HeartbeatResponse], error)
 }
 
 type workerRegistryClient struct {
@@ -47,11 +49,25 @@ func (c *workerRegistryClient) RegisterWorker(ctx context.Context, in *RegisterW
 	return out, nil
 }
 
+func (c *workerRegistryClient) StreamHeartbeat(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[HeartbeatRequest, HeartbeatResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &WorkerRegistry_ServiceDesc.Streams[0], WorkerRegistry_StreamHeartbeat_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[HeartbeatRequest, HeartbeatResponse]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type WorkerRegistry_StreamHeartbeatClient = grpc.ClientStreamingClient[HeartbeatRequest, HeartbeatResponse]
+
 // WorkerRegistryServer is the server API for WorkerRegistry service.
 // All implementations must embed UnimplementedWorkerRegistryServer
 // for forward compatibility.
 type WorkerRegistryServer interface {
 	RegisterWorker(context.Context, *RegisterWorkerRequest) (*RegisterWorkerResponse, error)
+	StreamHeartbeat(grpc.ClientStreamingServer[HeartbeatRequest, HeartbeatResponse]) error
 	mustEmbedUnimplementedWorkerRegistryServer()
 }
 
@@ -64,6 +80,9 @@ type UnimplementedWorkerRegistryServer struct{}
 
 func (UnimplementedWorkerRegistryServer) RegisterWorker(context.Context, *RegisterWorkerRequest) (*RegisterWorkerResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RegisterWorker not implemented")
+}
+func (UnimplementedWorkerRegistryServer) StreamHeartbeat(grpc.ClientStreamingServer[HeartbeatRequest, HeartbeatResponse]) error {
+	return status.Error(codes.Unimplemented, "method StreamHeartbeat not implemented")
 }
 func (UnimplementedWorkerRegistryServer) mustEmbedUnimplementedWorkerRegistryServer() {}
 func (UnimplementedWorkerRegistryServer) testEmbeddedByValue()                        {}
@@ -104,6 +123,13 @@ func _WorkerRegistry_RegisterWorker_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _WorkerRegistry_StreamHeartbeat_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(WorkerRegistryServer).StreamHeartbeat(&grpc.GenericServerStream[HeartbeatRequest, HeartbeatResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type WorkerRegistry_StreamHeartbeatServer = grpc.ClientStreamingServer[HeartbeatRequest, HeartbeatResponse]
+
 // WorkerRegistry_ServiceDesc is the grpc.ServiceDesc for WorkerRegistry service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -116,6 +142,12 @@ var WorkerRegistry_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _WorkerRegistry_RegisterWorker_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "StreamHeartbeat",
+			Handler:       _WorkerRegistry_StreamHeartbeat_Handler,
+			ClientStreams: true,
+		},
+	},
 	Metadata: "proto/scheduler.proto",
 }

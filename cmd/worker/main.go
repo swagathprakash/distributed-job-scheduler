@@ -97,6 +97,96 @@ func main() {
 		}
 	}()
 
+	// 5. Start periodic gRPC client streaming heartbeats (every 5 seconds)
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+
+		var stream pb.WorkerRegistry_StreamHeartbeatClient
+		var streamCancel context.CancelFunc
+
+		openStream := func() error {
+			if streamCancel != nil {
+				streamCancel()
+			}
+			var sCtx context.Context
+			sCtx, streamCancel = context.WithCancel(ctx)
+			s, err := grpcClient.StreamHeartbeat(sCtx)
+			if err != nil {
+				return err
+			}
+			stream = s
+			return nil
+		}
+
+		if err := openStream(); err != nil {
+			log.Warn("Initial heartbeat stream connection failed, will retry", "error", err)
+		} else {
+			log.Info("Worker heartbeat stream established successfully")
+		}
+
+		for {
+			select {
+			case <-ctx.Done():
+				if stream != nil {
+					_, _ = stream.CloseAndRecv()
+				}
+				if streamCancel != nil {
+					streamCancel()
+				}
+				return
+			case <-ticker.C:
+				activeJobs, maxConc, currConc := consumerMgr.GetStats()
+
+				if stream == nil {
+					// Re-register first to ensure ACTIVE status in DB and scheduler registry
+					reRegCtx, cancelReReg := context.WithTimeout(ctx, 3*time.Second)
+					_, _ = grpcClient.RegisterWorker(reRegCtx, &pb.RegisterWorkerRequest{
+						WorkerId:     cfg.WorkerID,
+						Hostname:     hostname,
+						Capabilities: capabilities,
+						Concurrency:  int32(cfg.Concurrency),
+						Version:      "v1.0.0",
+						Metadata: map[string]string{
+							"environment": "local",
+						},
+					})
+					cancelReReg()
+
+					if err := openStream(); err != nil {
+						log.Warn("Failed to reconnect heartbeat stream", "error", err)
+						continue
+					}
+					log.Info("Reconnected heartbeat stream successfully")
+				}
+
+				req := &pb.HeartbeatRequest{
+					WorkerId:           cfg.WorkerID,
+					Timestamp:          time.Now().Unix(),
+					ActiveJobIds:       activeJobs,
+					MaxConcurrency:     int32(maxConc),
+					CurrentConcurrency: int32(currConc),
+					Status:             "HEALTHY",
+				}
+
+				if err := stream.Send(req); err != nil {
+					log.Warn("Failed to send heartbeat, resetting stream", "error", err)
+					stream = nil
+					if streamCancel != nil {
+						streamCancel()
+					}
+				} else {
+					log.Debug("Sent heartbeat ping to scheduler",
+						"worker_id", cfg.WorkerID,
+						"active_jobs", len(activeJobs),
+						"current_concurrency", currConc,
+						"max_concurrency", maxConc,
+					)
+				}
+			}
+		}
+	}()
+
 	<-ctx.Done()
 	log.Info("Shutdown signal received, shutting down worker gracefully...")
 

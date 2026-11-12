@@ -16,6 +16,7 @@ import (
 	"github.com/swagathprakash/distributed-job-scheduler/internal/kafka"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/outbox"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/reaper"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/repository"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/usecase"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/worker_registry"
@@ -185,6 +186,15 @@ func main() {
 	// Start outbox publisher loop in background
 	go outboxPublisher.Start(ctx)
 	log.Info("Outbox publisher goroutine started", "poll_interval", "2s")
+
+	// 9. Initialize Worker Reaper Background Service
+	workerReaper := reaper.New(reaper.ReaperConfig{
+		SchedulerUseCase: schedulerUseCase,
+		CheckInterval:    5 * time.Second,
+		StaleTimeout:     15 * time.Second,
+		Logger:           log,
+	})
+	go workerReaper.Start(ctx)
 
 	<-ctx.Done()
 	log.Info("Shutdown signal received, shutting down scheduler gracefully...")
