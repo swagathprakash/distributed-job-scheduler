@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -14,6 +15,9 @@ import (
 	"github.com/swagathprakash/distributed-job-scheduler/internal/repository"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/worker_registry"
 )
+
+// ErrInvalidMessage indicates an unprocessable poison-pill or invalid message that should not be retried.
+var ErrInvalidMessage = errors.New("invalid message")
 
 // RegisterWorkerInput holds the domain input parameters for registering a worker.
 type RegisterWorkerInput struct {
@@ -199,7 +203,7 @@ func (u *schedulerUseCase) RegisterWorker(ctx context.Context, input RegisterWor
 // and dispatches it to the appropriate worker capability topic.
 func (u *schedulerUseCase) ProcessJobSubmission(ctx context.Context, msg kafka.JobSubmissionMessage) error {
 	if err := msg.Validate(); err != nil {
-		return fmt.Errorf("invalid job submission: %w", err)
+		return fmt.Errorf("%w: %v", ErrInvalidMessage, err)
 	}
 
 	createdAt := msg.CreatedAt
@@ -218,12 +222,37 @@ func (u *schedulerUseCase) ProcessJobSubmission(ctx context.Context, msg kafka.J
 		UpdatedAt: time.Now().UTC(),
 	}
 
-	if err := u.jobRepo.CreateJob(ctx, nil, job); err != nil {
+	created, err := u.jobRepo.CreateJob(ctx, nil, job)
+	if err != nil {
 		u.logger.Error("Failed to persist job submission in DB", "job_id", msg.JobID, "error", err)
 		return fmt.Errorf("failed to persist job: %w", err)
 	}
 
-	u.logger.Info("Job submission persisted successfully", "job_id", msg.JobID, "job_type", msg.JobType, "status", "PENDING")
+	if !created {
+		// Job ID already exists in DB. Inspect existing job state to prevent duplicate dispatch.
+		existing, err := u.jobRepo.GetJobByID(ctx, msg.JobID)
+		if err != nil {
+			return fmt.Errorf("failed to query existing job %s: %w", msg.JobID, err)
+		}
+		if existing == nil {
+			return fmt.Errorf("job %s conflicted on insert but could not be found", msg.JobID)
+		}
+
+		if existing.Status != "PENDING" {
+			u.logger.Info("Job already created and dispatched; ignoring duplicate submission",
+				"job_id", msg.JobID,
+				"status", existing.Status,
+			)
+			return nil
+		}
+
+		u.logger.Warn("Job already exists in PENDING state; proceeding to dispatch",
+			"job_id", msg.JobID,
+		)
+		job = *existing
+	} else {
+		u.logger.Info("Job submission persisted successfully", "job_id", msg.JobID, "job_type", msg.JobType, "status", "PENDING")
+	}
 
 	// Dispatch job to capability topic
 	if err := u.DispatchJob(ctx, job); err != nil {
@@ -238,8 +267,7 @@ func (u *schedulerUseCase) ProcessJobSubmission(ctx context.Context, msg kafka.J
 // 1. Determines topic name from job_type (jobs.<job_type>).
 // 2. Checks worker capability availability in registry and logs warning if no workers exist.
 // 3. Ensures capability Kafka topic exists.
-// 4. Updates PostgreSQL state to ASSIGNED and increments attempt.
-// 5. Publishes JobAssignmentMessage to Kafka capability topic.
+// 4. Atomically updates PostgreSQL state from PENDING to ASSIGNED and queues outbox event in ONE transaction.
 func (u *schedulerUseCase) DispatchJob(ctx context.Context, job models.Job) error {
 	topic := kafka.CapabilityTopic(job.JobType)
 
@@ -295,21 +323,30 @@ func (u *schedulerUseCase) DispatchJob(ctx context.Context, job models.Job) erro
 	}
 
 	// Execute BOTH the job status update AND the outbox insert in one atomic DB transaction.
-	// If either fails, the whole transaction rolls back — no partial state ever.
+	// We only transition if the job is currently PENDING to ensure concurrent duplicate dispatches
+	// cannot create multiple outbox events.
+	var dispatched bool
 	err = u.db.ExecTx(ctx, func(tx *sql.Tx) error {
-		// Step 1: Update job status to ASSIGNED in the transaction
-		if err := u.jobRepo.UpdateJobStatus(ctx, tx, job.JobID, "ASSIGNED", nextAttempt, nil); err != nil {
+		// Step 1: Update job status from PENDING to ASSIGNED in the transaction
+		updated, err := u.jobRepo.UpdateJobStatusIf(ctx, tx, job.JobID, "PENDING", "ASSIGNED", nextAttempt, nil)
+		if err != nil {
 			return fmt.Errorf("failed to update job status to ASSIGNED: %w", err)
+		}
+		if !updated {
+			u.logger.Warn("Job is no longer in PENDING status; skipping duplicate dispatch and outbox event creation",
+				"job_id", job.JobID,
+			)
+			return nil
 		}
 
 		// Step 2: Write Kafka message payload to outbox table in the SAME transaction
-		// This row will be picked up by the OutboxPublisher and sent to Kafka asynchronously.
 		if u.outboxRepo != nil {
 			if err := u.outboxRepo.CreateEvent(ctx, tx, "job", job.JobID, topic, assignmentBytes); err != nil {
 				return fmt.Errorf("failed to insert outbox event: %w", err)
 			}
 		}
 
+		dispatched = true
 		return nil
 	})
 	if err != nil {
@@ -318,6 +355,13 @@ func (u *schedulerUseCase) DispatchJob(ctx context.Context, job models.Job) erro
 			"error", err,
 		)
 		return err
+	}
+
+	if !dispatched {
+		u.logger.Info("Job dispatch skipped because job was not in PENDING state",
+			"job_id", job.JobID,
+		)
+		return nil
 	}
 
 	u.logger.Info("Dispatch transaction committed: job ASSIGNED and outbox event queued",
@@ -344,7 +388,7 @@ func (u *schedulerUseCase) DispatchJob(ctx context.Context, job models.Job) erro
 //   - Marks job as permanently FAILED in PostgreSQL.
 func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobResultMessage) error {
 	if err := msg.Validate(); err != nil {
-		return fmt.Errorf("invalid job result message: %w", err)
+		return fmt.Errorf("%w: %v", ErrInvalidMessage, err)
 	}
 
 	u.logger.Info("Processing worker job result",
@@ -365,7 +409,7 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 	}
 	if existingJob == nil {
 		u.logger.Warn("Received result for unknown job ID", "job_id", msg.JobID, "worker_id", msg.WorkerID)
-		return fmt.Errorf("job %s not found for result correlation", msg.JobID)
+		return fmt.Errorf("%w: job %s not found for result correlation", ErrInvalidMessage, msg.JobID)
 	}
 
 	u.logger.Info("Correlated job result with stored job",
@@ -377,12 +421,23 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 		"worker_id", msg.WorkerID,
 	)
 
-	// If job has already succeeded, ignore duplicate or out-of-order results
-	if existingJob.Status == "SUCCEEDED" {
-		u.logger.Warn("Ignoring result for already SUCCEEDED job",
+	// If job has already reached a terminal state, ignore duplicate or out-of-order results
+	if existingJob.Status == "SUCCEEDED" || existingJob.Status == "FAILED" {
+		u.logger.Warn("Ignoring result for already terminal job",
 			"job_id", msg.JobID,
-			"status", msg.Status,
+			"job_status", existingJob.Status,
+			"result_status", msg.Status,
 			"result_attempt", msg.Attempt,
+		)
+		return nil
+	}
+
+	// If result is for an older attempt, ignore it to prevent out-of-order state corruption
+	if msg.Attempt < existingJob.Attempt {
+		u.logger.Warn("Ignoring result for older attempt",
+			"job_id", msg.JobID,
+			"result_attempt", msg.Attempt,
+			"current_attempt", existingJob.Attempt,
 		)
 		return nil
 	}

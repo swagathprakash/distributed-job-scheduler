@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 
+	kafkaGo "github.com/segmentio/kafka-go"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/kafka"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/resilience"
@@ -18,6 +20,8 @@ type ResultConsumerConfig struct {
 	Brokers          string
 	Topic            string
 	GroupID          string
+	DLQTopic         string
+	Producer         kafka.Producer
 	Consumer         kafka.Consumer
 	SchedulerUseCase usecase.SchedulerUseCase
 	Logger           logger.Logger
@@ -26,6 +30,8 @@ type ResultConsumerConfig struct {
 // ResultConsumer consumes job execution results from Kafka and passes them to the use case.
 type ResultConsumer struct {
 	consumer kafka.Consumer
+	producer kafka.Producer
+	dlqTopic string
 	useCase  usecase.SchedulerUseCase
 	logger   logger.Logger
 }
@@ -42,6 +48,11 @@ func NewResultConsumer(cfg ResultConsumerConfig) *ResultConsumer {
 		topic = "job-results"
 	}
 
+	dlqTopic := cfg.DLQTopic
+	if dlqTopic == "" && topic != "" {
+		dlqTopic = topic + "-dlq"
+	}
+
 	c := cfg.Consumer
 	if c == nil {
 		c = kafka.NewConsumer(kafka.ConsumerConfig{
@@ -53,8 +64,51 @@ func NewResultConsumer(cfg ResultConsumerConfig) *ResultConsumer {
 
 	return &ResultConsumer{
 		consumer: c,
+		producer: cfg.Producer,
+		dlqTopic: dlqTopic,
 		useCase:  cfg.SchedulerUseCase,
 		logger:   cfg.Logger,
+	}
+}
+
+// routeToDLQ publishes an invalid or unprocessable message to the DLQ topic.
+func (rc *ResultConsumer) routeToDLQ(ctx context.Context, msg kafkaGo.Message, reason string) {
+	if rc.producer == nil || rc.dlqTopic == "" {
+		rc.logger.Warn("DLQ producer not configured; invalid result message preserved in logs only",
+			"topic", msg.Topic,
+			"key", string(msg.Key),
+			"offset", msg.Offset,
+			"reason", reason,
+		)
+		return
+	}
+
+	dlqMsg := DeadLetterMessage{
+		OriginalTopic:     msg.Topic,
+		OriginalKey:       string(msg.Key),
+		OriginalPayload:   string(msg.Value),
+		OriginalOffset:    msg.Offset,
+		OriginalPartition: msg.Partition,
+		Reason:            reason,
+		FailedAt:          time.Now().UTC(),
+	}
+
+	dlqBytes, err := json.Marshal(dlqMsg)
+	if err != nil {
+		rc.logger.Error("Failed to marshal DLQ message for result", "error", err)
+		return
+	}
+
+	err = resilience.Retry(ctx, resilience.RetryConfig{
+		MaxAttempts:     3,
+		InitialInterval: 100 * time.Millisecond,
+	}, func(rCtx context.Context) error {
+		return rc.producer.PublishRaw(rCtx, rc.dlqTopic, string(msg.Key), dlqBytes)
+	})
+	if err != nil {
+		rc.logger.Error("Failed to route invalid result message to DLQ topic", "dlq_topic", rc.dlqTopic, "error", err)
+	} else {
+		rc.logger.Info("Routed invalid result message to DLQ topic", "dlq_topic", rc.dlqTopic, "key", string(msg.Key), "offset", msg.Offset)
 	}
 }
 
@@ -100,27 +154,86 @@ func (rc *ResultConsumer) Start(ctx context.Context) error {
 
 		var result kafka.JobResultMessage
 		if err := json.Unmarshal(msg.Value, &result); err != nil {
-			rc.logger.Error("Malformed job result message received; committing offset to avoid stalling",
+			rc.logger.Error("Malformed job result message received; routing to DLQ and committing offset",
 				"error", err,
 				"payload", string(msg.Value),
 				"offset", msg.Offset,
 			)
-			commitErr := resilience.Retry(ctx, resilience.RetryConfig{
+			rc.routeToDLQ(ctx, msg, fmt.Sprintf("malformed json: %v", err))
+
+			_ = resilience.Retry(ctx, resilience.RetryConfig{
 				MaxAttempts:     3,
 				InitialInterval: 100 * time.Millisecond,
 			}, func(rCtx context.Context) error {
 				return rc.consumer.CommitMessages(rCtx, msg)
 			})
-			if commitErr != nil {
-				rc.logger.Warn("Failed to commit offset for malformed message", "error", commitErr)
-			}
 			continue
 		}
 
-		if err := rc.useCase.ProcessJobResult(ctx, result); err != nil {
-			rc.logger.Error("Failed to process job result", "job_id", result.JobID, "error", err)
+		err = rc.useCase.ProcessJobResult(ctx, result)
+		if err != nil {
+			if errors.Is(err, usecase.ErrInvalidMessage) {
+				rc.logger.Error("Invalid job result message; routing to DLQ and committing offset",
+					"job_id", result.JobID,
+					"error", err,
+					"offset", msg.Offset,
+				)
+				rc.routeToDLQ(ctx, msg, err.Error())
+
+				_ = resilience.Retry(ctx, resilience.RetryConfig{
+					MaxAttempts:     3,
+					InitialInterval: 100 * time.Millisecond,
+				}, func(rCtx context.Context) error {
+					return rc.consumer.CommitMessages(rCtx, msg)
+				})
+				continue
+			}
+
+			// Temporary DB/processing error: do NOT commit offset!
+			// Retry with reasonable backoff until successful or context canceled.
+			rc.logger.Error("Temporary processing error for job result; retrying without committing offset",
+				"job_id", result.JobID,
+				"error", err,
+				"offset", msg.Offset,
+			)
+
+			retryBackoff := resilience.NewExponentialBackoff(resilience.RetryConfig{
+				InitialInterval:     500 * time.Millisecond,
+				MaxInterval:         10 * time.Second,
+				Multiplier:          1.5,
+				RandomizationFactor: 0.1,
+			})
+
+			for {
+				delay := retryBackoff.NextBackoff()
+				if sleepErr := retryBackoff.Sleep(ctx, delay); sleepErr != nil {
+					return nil // context canceled, exit cleanly without committing offset
+				}
+
+				err = rc.useCase.ProcessJobResult(ctx, result)
+				if err == nil {
+					rc.logger.Info("Successfully recovered and processed job result on retry", "job_id", result.JobID)
+					break
+				}
+
+				if errors.Is(err, usecase.ErrInvalidMessage) {
+					rc.logger.Error("Job result failed permanently on retry; routing to DLQ",
+						"job_id", result.JobID,
+						"error", err,
+					)
+					rc.routeToDLQ(ctx, msg, err.Error())
+					break
+				}
+
+				rc.logger.Error("Retry failed for job result; continuing backoff without committing offset",
+					"job_id", result.JobID,
+					"error", err,
+					"next_retry_backoff", delay.String(),
+				)
+			}
 		}
 
+		// Commit Kafka offset ONLY after successful processing (or terminal DLQ routing)
 		commitErr := resilience.Retry(ctx, resilience.RetryConfig{
 			MaxAttempts:     3,
 			InitialInterval: 100 * time.Millisecond,

@@ -54,7 +54,12 @@ func main() {
 	log.Info("Connected to PostgreSQL database successfully")
 
 	// 2. Ensure system Kafka topics exist
-	topics := []string{cfg.JobSubmissionTopic, cfg.JobResultTopic}
+	topics := []string{
+		cfg.JobSubmissionTopic,
+		cfg.JobSubmissionDLQTopic,
+		cfg.JobResultTopic,
+		cfg.JobResultDLQTopic,
+	}
 	topicInitCtx, cancelTopicInit := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelTopicInit()
 
@@ -133,6 +138,8 @@ func main() {
 		Brokers:          cfg.KafkaBrokers,
 		Topic:            cfg.JobSubmissionTopic,
 		GroupID:          "scheduler",
+		DLQTopic:         cfg.JobSubmissionDLQTopic,
+		Producer:         producer,
 		SchedulerUseCase: schedulerUseCase,
 		Logger:           log,
 	})
@@ -142,6 +149,8 @@ func main() {
 		Brokers:          cfg.KafkaBrokers,
 		Topic:            cfg.JobResultTopic,
 		GroupID:          "scheduler-results",
+		DLQTopic:         cfg.JobResultDLQTopic,
+		Producer:         producer,
 		SchedulerUseCase: schedulerUseCase,
 		Logger:           log,
 	})

@@ -13,10 +13,11 @@ import (
 
 // JobRepository handles database operations for jobs.
 type JobRepository interface {
-	CreateJob(ctx context.Context, tx *sql.Tx, job models.Job) error
+	CreateJob(ctx context.Context, tx *sql.Tx, job models.Job) (bool, error)
 	GetJobByID(ctx context.Context, jobID string) (*models.Job, error)
 	ListJobs(ctx context.Context, jobID *string) ([]models.Job, error)
 	UpdateJobStatus(ctx context.Context, tx *sql.Tx, jobID string, status string, attempt int, workerID *string) error
+	UpdateJobStatusIf(ctx context.Context, tx *sql.Tx, jobID string, expectedStatus string, newStatus string, attempt int, workerID *string) (bool, error)
 }
 
 // jobRepository implements JobRepository.
@@ -29,8 +30,9 @@ func NewJobRepository(d db.DB) JobRepository {
 	return &jobRepository{db: d}
 }
 
-// CreateJob inserts a new job into the jobs table. If a job with the same ID already exists, it is ignored (idempotent).
-func (r *jobRepository) CreateJob(ctx context.Context, tx *sql.Tx, job models.Job) error {
+// CreateJob inserts a new job into the jobs table. If a job with the same ID already exists,
+// it is ignored (idempotent) and returns (false, nil). Returns (true, nil) if newly created.
+func (r *jobRepository) CreateJob(ctx context.Context, tx *sql.Tx, job models.Job) (bool, error) {
 	query := `
 		INSERT INTO jobs (job_id, job_type, payload, status, worker_id, attempt, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -48,7 +50,7 @@ func (r *jobRepository) CreateJob(ctx context.Context, tx *sql.Tx, job models.Jo
 	}
 
 	exec := r.db.GetExecutor(tx)
-	_, err := exec.ExecContext(ctx, query,
+	res, err := exec.ExecContext(ctx, query,
 		job.JobID,
 		job.JobType,
 		job.Payload,
@@ -59,10 +61,15 @@ func (r *jobRepository) CreateJob(ctx context.Context, tx *sql.Tx, job models.Jo
 		updatedAt,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to insert job: %w", err)
+		return false, fmt.Errorf("failed to insert job: %w", err)
 	}
 
-	return nil
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rows > 0, nil
 }
 
 // GetJobByID retrieves a single job by its ID.
@@ -165,4 +172,28 @@ func (r *jobRepository) UpdateJobStatus(ctx context.Context, tx *sql.Tx, jobID s
 	}
 
 	return nil
+}
+
+// UpdateJobStatusIf updates the job status only if its current status matches expectedStatus.
+// Returns true if the status was updated, false if the current status did not match or job not found.
+func (r *jobRepository) UpdateJobStatusIf(ctx context.Context, tx *sql.Tx, jobID string, expectedStatus string, newStatus string, attempt int, workerID *string) (bool, error) {
+	query := `
+		UPDATE jobs
+		SET status = $1, attempt = $2, worker_id = $3, updated_at = $4
+		WHERE job_id = $5 AND status = $6
+	`
+
+	now := time.Now().UTC()
+	exec := r.db.GetExecutor(tx)
+	res, err := exec.ExecContext(ctx, query, newStatus, attempt, workerID, now, jobID, expectedStatus)
+	if err != nil {
+		return false, fmt.Errorf("failed to update job status for %s from %s to %s: %w", jobID, expectedStatus, newStatus, err)
+	}
+
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rows > 0, nil
 }
