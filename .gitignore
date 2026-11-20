@@ -3,3 +3,4 @@
 .guide/
 *.env
 .context/
+.kilo

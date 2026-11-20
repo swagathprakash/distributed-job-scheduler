@@ -54,7 +54,7 @@ type mockOutboxRepo struct {
 	events         []models.OutboxEvent
 }
 
-func (m *mockOutboxRepo) FetchPending(ctx context.Context, limit int) ([]models.OutboxEvent, error) {
+func (m *mockOutboxRepo) FetchPending(ctx context.Context, limit int, maxRetries int) ([]models.OutboxEvent, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.fetchCalls++
@@ -68,7 +68,7 @@ func (m *mockOutboxRepo) MarkPublished(ctx context.Context, id string) error {
 	return nil
 }
 
-func (m *mockOutboxRepo) MarkFailed(ctx context.Context, id string) error {
+func (m *mockOutboxRepo) MarkFailed(ctx context.Context, id string, lastErr string, nextRetryAt *time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.failedCalls++
@@ -77,6 +77,14 @@ func (m *mockOutboxRepo) MarkFailed(ctx context.Context, id string) error {
 
 func (m *mockOutboxRepo) CreateEvent(ctx context.Context, tx *sql.Tx, aggregateType, aggregateID, topic string, payload []byte) error {
 	return nil
+}
+
+func (m *mockOutboxRepo) CountStranded(ctx context.Context, maxRetries int) (int, error) {
+	return 0, nil
+}
+
+func (m *mockOutboxRepo) FetchStranded(ctx context.Context, maxRetries int, limit int) ([]models.OutboxEvent, error) {
+	return nil, nil
 }
 
 func TestPublisher_CircuitBreakerHaltsBatch(t *testing.T) {

@@ -15,9 +15,12 @@ import (
 type JobRepository interface {
 	CreateJob(ctx context.Context, tx *sql.Tx, job models.Job) (bool, error)
 	GetJobByID(ctx context.Context, jobID string) (*models.Job, error)
-	ListJobs(ctx context.Context, jobID *string) ([]models.Job, error)
 	UpdateJobStatus(ctx context.Context, tx *sql.Tx, jobID string, status string, attempt int, workerID *string) error
 	UpdateJobStatusIf(ctx context.Context, tx *sql.Tx, jobID string, expectedStatus string, newStatus string, attempt int, workerID *string) (bool, error)
+	// Lease tracking for worker disappearance recovery.
+	ClaimJob(ctx context.Context, tx *sql.Tx, jobID string, workerID string, leaseDuration time.Duration) (claimed bool, attempt int, leaseExpiry time.Time, err error)
+	RenewLease(ctx context.Context, tx *sql.Tx, jobID string, workerID string, leaseDuration time.Duration) (renewed bool, leaseExpiry time.Time, err error)
+	FetchExpiredLeases(ctx context.Context, expiredBefore time.Time, limit int) ([]models.JobLease, error)
 }
 
 // jobRepository implements JobRepository.
@@ -75,7 +78,7 @@ func (r *jobRepository) CreateJob(ctx context.Context, tx *sql.Tx, job models.Jo
 // GetJobByID retrieves a single job by its ID.
 func (r *jobRepository) GetJobByID(ctx context.Context, jobID string) (*models.Job, error) {
 	query := `
-		SELECT job_id, job_type, payload, status, worker_id, attempt, created_at, updated_at
+		SELECT job_id, job_type, payload, status, worker_id, attempt, assigned_worker, attempt_started_at, lease_expiry, created_at, updated_at
 		FROM jobs
 		WHERE job_id = $1
 	`
@@ -88,6 +91,9 @@ func (r *jobRepository) GetJobByID(ctx context.Context, jobID string) (*models.J
 		&j.Status,
 		&j.WorkerID,
 		&j.Attempt,
+		&j.AssignedWorker,
+		&j.AttemptStartedAt,
+		&j.LeaseExpiry,
 		&j.CreatedAt,
 		&j.UpdatedAt,
 	)
@@ -99,53 +105,6 @@ func (r *jobRepository) GetJobByID(ctx context.Context, jobID string) (*models.J
 	}
 
 	return &j, nil
-}
-
-// ListJobs retrieves jobs from the database, optionally filtering by jobID.
-func (r *jobRepository) ListJobs(ctx context.Context, jobID *string) ([]models.Job, error) {
-	query := `
-		SELECT job_id, job_type, payload, status, worker_id, attempt, created_at, updated_at
-		FROM jobs
-	`
-	var rows *sql.Rows
-	var err error
-
-	if jobID != nil && *jobID != "" {
-		query += " WHERE job_id = $1 ORDER BY created_at DESC"
-		rows, err = r.db.QueryContext(ctx, query, *jobID)
-	} else {
-		query += " ORDER BY created_at DESC"
-		rows, err = r.db.QueryContext(ctx, query)
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to query jobs: %w", err)
-	}
-	defer rows.Close()
-
-	var jobs []models.Job
-	for rows.Next() {
-		var j models.Job
-		if err := rows.Scan(
-			&j.JobID,
-			&j.JobType,
-			&j.Payload,
-			&j.Status,
-			&j.WorkerID,
-			&j.Attempt,
-			&j.CreatedAt,
-			&j.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("failed to scan job row: %w", err)
-		}
-		jobs = append(jobs, j)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating job rows: %w", err)
-	}
-
-	return jobs, nil
 }
 
 // UpdateJobStatus updates the status, attempt count, optional worker_id, and updated_at for a job.
@@ -196,4 +155,81 @@ func (r *jobRepository) UpdateJobStatusIf(ctx context.Context, tx *sql.Tx, jobID
 	}
 
 	return rows > 0, nil
+}
+
+// ClaimJob attempts to claim a job for a worker with a lease conditionally and safely.
+// If another worker has an active lease or the job is not in an assignable state, it returns (false, 0, zeroTime, nil).
+func (r *jobRepository) ClaimJob(ctx context.Context, tx *sql.Tx, jobID string, workerID string, leaseDuration time.Duration) (bool, int, time.Time, error) {
+	now := time.Now().UTC()
+	expiry := now.Add(leaseDuration)
+	query := `
+		UPDATE jobs
+		SET status = 'ASSIGNED', assigned_worker = $1, worker_id = $1,
+		    attempt_started_at = $2, lease_expiry = $3, updated_at = $2
+		WHERE job_id = $4 AND status IN ('PENDING', 'ASSIGNED') AND (lease_expiry IS NULL OR lease_expiry < $2)
+		RETURNING attempt, lease_expiry
+	`
+	exec := r.db.GetExecutor(tx)
+	var attempt int
+	var actualExpiry time.Time
+	err := exec.QueryRowContext(ctx, query, workerID, now, expiry, jobID).Scan(&attempt, &actualExpiry)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, 0, time.Time{}, nil
+		}
+		return false, 0, time.Time{}, fmt.Errorf("failed to claim job %s: %w", jobID, err)
+	}
+	return true, attempt, actualExpiry, nil
+}
+
+// RenewLease extends the lease for a job currently claimed by the specified worker.
+// Safe against expired leases or jobs reassigned to other workers.
+func (r *jobRepository) RenewLease(ctx context.Context, tx *sql.Tx, jobID string, workerID string, leaseDuration time.Duration) (bool, time.Time, error) {
+	now := time.Now().UTC()
+	expiry := now.Add(leaseDuration)
+	query := `
+		UPDATE jobs
+		SET lease_expiry = $1, updated_at = $2
+		WHERE job_id = $3 AND assigned_worker = $4 AND status = 'ASSIGNED' AND lease_expiry >= $2
+		RETURNING lease_expiry
+	`
+	exec := r.db.GetExecutor(tx)
+	var actualExpiry time.Time
+	err := exec.QueryRowContext(ctx, query, expiry, now, jobID, workerID).Scan(&actualExpiry)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, time.Time{}, nil
+		}
+		return false, time.Time{}, fmt.Errorf("failed to renew lease for %s: %w", jobID, err)
+	}
+	return true, actualExpiry, nil
+}
+
+// FetchExpiredLeases returns jobs currently in ASSIGNED status whose lease has expired.
+func (r *jobRepository) FetchExpiredLeases(ctx context.Context, expiredBefore time.Time, limit int) ([]models.JobLease, error) {
+	query := `
+		SELECT job_id, COALESCE(assigned_worker, ''), attempt, COALESCE(attempt_started_at, created_at), COALESCE(lease_expiry, created_at), job_type, status, payload
+		FROM jobs
+		WHERE lease_expiry IS NOT NULL AND lease_expiry < $1 AND status = 'ASSIGNED'
+		ORDER BY lease_expiry ASC
+		LIMIT $2
+	`
+	rows, err := r.db.QueryContext(ctx, query, expiredBefore, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch expired leases: %w", err)
+	}
+	defer rows.Close()
+
+	var out []models.JobLease
+	for rows.Next() {
+		var jl models.JobLease
+		var started, expiry time.Time
+		if err := rows.Scan(&jl.JobID, &jl.AssignedWorker, &jl.Attempt, &started, &expiry, &jl.JobType, &jl.Status, &jl.Payload); err != nil {
+			return nil, err
+		}
+		jl.AttemptStartedAt = started
+		jl.LeaseExpiry = expiry
+		out = append(out, jl)
+	}
+	return out, rows.Err()
 }

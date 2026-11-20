@@ -293,6 +293,254 @@ func (x *HeartbeatResponse) GetMessage() string {
 	return ""
 }
 
+type ClaimJobRequest struct {
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	JobId                string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	WorkerId             string                 `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
+	LeaseDurationSeconds int64                  `protobuf:"varint,3,opt,name=lease_duration_seconds,json=leaseDurationSeconds,proto3" json:"lease_duration_seconds,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *ClaimJobRequest) Reset() {
+	*x = ClaimJobRequest{}
+	mi := &file_proto_scheduler_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClaimJobRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClaimJobRequest) ProtoMessage() {}
+
+func (x *ClaimJobRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_scheduler_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClaimJobRequest.ProtoReflect.Descriptor instead.
+func (*ClaimJobRequest) Descriptor() ([]byte, []int) {
+	return file_proto_scheduler_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *ClaimJobRequest) GetJobId() string {
+	if x != nil {
+		return x.JobId
+	}
+	return ""
+}
+
+func (x *ClaimJobRequest) GetWorkerId() string {
+	if x != nil {
+		return x.WorkerId
+	}
+	return ""
+}
+
+func (x *ClaimJobRequest) GetLeaseDurationSeconds() int64 {
+	if x != nil {
+		return x.LeaseDurationSeconds
+	}
+	return 0
+}
+
+type ClaimJobResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Success         bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Message         string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
+	Attempt         int32                  `protobuf:"varint,3,opt,name=attempt,proto3" json:"attempt,omitempty"`
+	LeaseExpiryUnix int64                  `protobuf:"varint,4,opt,name=lease_expiry_unix,json=leaseExpiryUnix,proto3" json:"lease_expiry_unix,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ClaimJobResponse) Reset() {
+	*x = ClaimJobResponse{}
+	mi := &file_proto_scheduler_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClaimJobResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClaimJobResponse) ProtoMessage() {}
+
+func (x *ClaimJobResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_scheduler_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClaimJobResponse.ProtoReflect.Descriptor instead.
+func (*ClaimJobResponse) Descriptor() ([]byte, []int) {
+	return file_proto_scheduler_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *ClaimJobResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *ClaimJobResponse) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+func (x *ClaimJobResponse) GetAttempt() int32 {
+	if x != nil {
+		return x.Attempt
+	}
+	return 0
+}
+
+func (x *ClaimJobResponse) GetLeaseExpiryUnix() int64 {
+	if x != nil {
+		return x.LeaseExpiryUnix
+	}
+	return 0
+}
+
+type RenewJobLeaseRequest struct {
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	JobId                string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	WorkerId             string                 `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
+	LeaseDurationSeconds int64                  `protobuf:"varint,3,opt,name=lease_duration_seconds,json=leaseDurationSeconds,proto3" json:"lease_duration_seconds,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *RenewJobLeaseRequest) Reset() {
+	*x = RenewJobLeaseRequest{}
+	mi := &file_proto_scheduler_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RenewJobLeaseRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RenewJobLeaseRequest) ProtoMessage() {}
+
+func (x *RenewJobLeaseRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_scheduler_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RenewJobLeaseRequest.ProtoReflect.Descriptor instead.
+func (*RenewJobLeaseRequest) Descriptor() ([]byte, []int) {
+	return file_proto_scheduler_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *RenewJobLeaseRequest) GetJobId() string {
+	if x != nil {
+		return x.JobId
+	}
+	return ""
+}
+
+func (x *RenewJobLeaseRequest) GetWorkerId() string {
+	if x != nil {
+		return x.WorkerId
+	}
+	return ""
+}
+
+func (x *RenewJobLeaseRequest) GetLeaseDurationSeconds() int64 {
+	if x != nil {
+		return x.LeaseDurationSeconds
+	}
+	return 0
+}
+
+type RenewJobLeaseResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Success         bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Message         string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
+	LeaseExpiryUnix int64                  `protobuf:"varint,3,opt,name=lease_expiry_unix,json=leaseExpiryUnix,proto3" json:"lease_expiry_unix,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *RenewJobLeaseResponse) Reset() {
+	*x = RenewJobLeaseResponse{}
+	mi := &file_proto_scheduler_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RenewJobLeaseResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RenewJobLeaseResponse) ProtoMessage() {}
+
+func (x *RenewJobLeaseResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_scheduler_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RenewJobLeaseResponse.ProtoReflect.Descriptor instead.
+func (*RenewJobLeaseResponse) Descriptor() ([]byte, []int) {
+	return file_proto_scheduler_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *RenewJobLeaseResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *RenewJobLeaseResponse) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+func (x *RenewJobLeaseResponse) GetLeaseExpiryUnix() int64 {
+	if x != nil {
+		return x.LeaseExpiryUnix
+	}
+	return 0
+}
+
 var File_proto_scheduler_proto protoreflect.FileDescriptor
 
 const file_proto_scheduler_proto_rawDesc = "" +
@@ -320,10 +568,29 @@ const file_proto_scheduler_proto_rawDesc = "" +
 	"\x06status\x18\x06 \x01(\tR\x06status\"Q\n" +
 	"\x11HeartbeatResponse\x12\"\n" +
 	"\facknowledged\x18\x01 \x01(\bR\facknowledged\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage2\xb7\x01\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"{\n" +
+	"\x0fClaimJobRequest\x12\x15\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x1b\n" +
+	"\tworker_id\x18\x02 \x01(\tR\bworkerId\x124\n" +
+	"\x16lease_duration_seconds\x18\x03 \x01(\x03R\x14leaseDurationSeconds\"\x8c\x01\n" +
+	"\x10ClaimJobResponse\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\x12\x18\n" +
+	"\aattempt\x18\x03 \x01(\x05R\aattempt\x12*\n" +
+	"\x11lease_expiry_unix\x18\x04 \x01(\x03R\x0fleaseExpiryUnix\"\x80\x01\n" +
+	"\x14RenewJobLeaseRequest\x12\x15\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x1b\n" +
+	"\tworker_id\x18\x02 \x01(\tR\bworkerId\x124\n" +
+	"\x16lease_duration_seconds\x18\x03 \x01(\x03R\x14leaseDurationSeconds\"w\n" +
+	"\x15RenewJobLeaseResponse\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\x12*\n" +
+	"\x11lease_expiry_unix\x18\x03 \x01(\x03R\x0fleaseExpiryUnix2\xd0\x02\n" +
 	"\x0eWorkerRegistry\x12U\n" +
 	"\x0eRegisterWorker\x12 .scheduler.RegisterWorkerRequest\x1a!.scheduler.RegisterWorkerResponse\x12N\n" +
-	"\x0fStreamHeartbeat\x12\x1b.scheduler.HeartbeatRequest\x1a\x1c.scheduler.HeartbeatResponse(\x01B;Z9github.com/swagathprakash/distributed-job-scheduler/protob\x06proto3"
+	"\x0fStreamHeartbeat\x12\x1b.scheduler.HeartbeatRequest\x1a\x1c.scheduler.HeartbeatResponse(\x01\x12C\n" +
+	"\bClaimJob\x12\x1a.scheduler.ClaimJobRequest\x1a\x1b.scheduler.ClaimJobResponse\x12R\n" +
+	"\rRenewJobLease\x12\x1f.scheduler.RenewJobLeaseRequest\x1a .scheduler.RenewJobLeaseResponseB;Z9github.com/swagathprakash/distributed-job-scheduler/protob\x06proto3"
 
 var (
 	file_proto_scheduler_proto_rawDescOnce sync.Once
@@ -337,22 +604,30 @@ func file_proto_scheduler_proto_rawDescGZIP() []byte {
 	return file_proto_scheduler_proto_rawDescData
 }
 
-var file_proto_scheduler_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_proto_scheduler_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_proto_scheduler_proto_goTypes = []any{
 	(*RegisterWorkerRequest)(nil),  // 0: scheduler.RegisterWorkerRequest
 	(*RegisterWorkerResponse)(nil), // 1: scheduler.RegisterWorkerResponse
 	(*HeartbeatRequest)(nil),       // 2: scheduler.HeartbeatRequest
 	(*HeartbeatResponse)(nil),      // 3: scheduler.HeartbeatResponse
-	nil,                            // 4: scheduler.RegisterWorkerRequest.MetadataEntry
+	(*ClaimJobRequest)(nil),        // 4: scheduler.ClaimJobRequest
+	(*ClaimJobResponse)(nil),       // 5: scheduler.ClaimJobResponse
+	(*RenewJobLeaseRequest)(nil),   // 6: scheduler.RenewJobLeaseRequest
+	(*RenewJobLeaseResponse)(nil),  // 7: scheduler.RenewJobLeaseResponse
+	nil,                            // 8: scheduler.RegisterWorkerRequest.MetadataEntry
 }
 var file_proto_scheduler_proto_depIdxs = []int32{
-	4, // 0: scheduler.RegisterWorkerRequest.metadata:type_name -> scheduler.RegisterWorkerRequest.MetadataEntry
+	8, // 0: scheduler.RegisterWorkerRequest.metadata:type_name -> scheduler.RegisterWorkerRequest.MetadataEntry
 	0, // 1: scheduler.WorkerRegistry.RegisterWorker:input_type -> scheduler.RegisterWorkerRequest
 	2, // 2: scheduler.WorkerRegistry.StreamHeartbeat:input_type -> scheduler.HeartbeatRequest
-	1, // 3: scheduler.WorkerRegistry.RegisterWorker:output_type -> scheduler.RegisterWorkerResponse
-	3, // 4: scheduler.WorkerRegistry.StreamHeartbeat:output_type -> scheduler.HeartbeatResponse
-	3, // [3:5] is the sub-list for method output_type
-	1, // [1:3] is the sub-list for method input_type
+	4, // 3: scheduler.WorkerRegistry.ClaimJob:input_type -> scheduler.ClaimJobRequest
+	6, // 4: scheduler.WorkerRegistry.RenewJobLease:input_type -> scheduler.RenewJobLeaseRequest
+	1, // 5: scheduler.WorkerRegistry.RegisterWorker:output_type -> scheduler.RegisterWorkerResponse
+	3, // 6: scheduler.WorkerRegistry.StreamHeartbeat:output_type -> scheduler.HeartbeatResponse
+	5, // 7: scheduler.WorkerRegistry.ClaimJob:output_type -> scheduler.ClaimJobResponse
+	7, // 8: scheduler.WorkerRegistry.RenewJobLease:output_type -> scheduler.RenewJobLeaseResponse
+	5, // [5:9] is the sub-list for method output_type
+	1, // [1:5] is the sub-list for method input_type
 	1, // [1:1] is the sub-list for extension type_name
 	1, // [1:1] is the sub-list for extension extendee
 	0, // [0:1] is the sub-list for field type_name
@@ -369,7 +644,7 @@ func file_proto_scheduler_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_scheduler_proto_rawDesc), len(file_proto_scheduler_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

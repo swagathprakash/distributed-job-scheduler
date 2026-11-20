@@ -21,6 +21,8 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	WorkerRegistry_RegisterWorker_FullMethodName  = "/scheduler.WorkerRegistry/RegisterWorker"
 	WorkerRegistry_StreamHeartbeat_FullMethodName = "/scheduler.WorkerRegistry/StreamHeartbeat"
+	WorkerRegistry_ClaimJob_FullMethodName        = "/scheduler.WorkerRegistry/ClaimJob"
+	WorkerRegistry_RenewJobLease_FullMethodName   = "/scheduler.WorkerRegistry/RenewJobLease"
 )
 
 // WorkerRegistryClient is the client API for WorkerRegistry service.
@@ -29,6 +31,8 @@ const (
 type WorkerRegistryClient interface {
 	RegisterWorker(ctx context.Context, in *RegisterWorkerRequest, opts ...grpc.CallOption) (*RegisterWorkerResponse, error)
 	StreamHeartbeat(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[HeartbeatRequest, HeartbeatResponse], error)
+	ClaimJob(ctx context.Context, in *ClaimJobRequest, opts ...grpc.CallOption) (*ClaimJobResponse, error)
+	RenewJobLease(ctx context.Context, in *RenewJobLeaseRequest, opts ...grpc.CallOption) (*RenewJobLeaseResponse, error)
 }
 
 type workerRegistryClient struct {
@@ -62,12 +66,34 @@ func (c *workerRegistryClient) StreamHeartbeat(ctx context.Context, opts ...grpc
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type WorkerRegistry_StreamHeartbeatClient = grpc.ClientStreamingClient[HeartbeatRequest, HeartbeatResponse]
 
+func (c *workerRegistryClient) ClaimJob(ctx context.Context, in *ClaimJobRequest, opts ...grpc.CallOption) (*ClaimJobResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ClaimJobResponse)
+	err := c.cc.Invoke(ctx, WorkerRegistry_ClaimJob_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *workerRegistryClient) RenewJobLease(ctx context.Context, in *RenewJobLeaseRequest, opts ...grpc.CallOption) (*RenewJobLeaseResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RenewJobLeaseResponse)
+	err := c.cc.Invoke(ctx, WorkerRegistry_RenewJobLease_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // WorkerRegistryServer is the server API for WorkerRegistry service.
 // All implementations must embed UnimplementedWorkerRegistryServer
 // for forward compatibility.
 type WorkerRegistryServer interface {
 	RegisterWorker(context.Context, *RegisterWorkerRequest) (*RegisterWorkerResponse, error)
 	StreamHeartbeat(grpc.ClientStreamingServer[HeartbeatRequest, HeartbeatResponse]) error
+	ClaimJob(context.Context, *ClaimJobRequest) (*ClaimJobResponse, error)
+	RenewJobLease(context.Context, *RenewJobLeaseRequest) (*RenewJobLeaseResponse, error)
 	mustEmbedUnimplementedWorkerRegistryServer()
 }
 
@@ -83,6 +109,12 @@ func (UnimplementedWorkerRegistryServer) RegisterWorker(context.Context, *Regist
 }
 func (UnimplementedWorkerRegistryServer) StreamHeartbeat(grpc.ClientStreamingServer[HeartbeatRequest, HeartbeatResponse]) error {
 	return status.Error(codes.Unimplemented, "method StreamHeartbeat not implemented")
+}
+func (UnimplementedWorkerRegistryServer) ClaimJob(context.Context, *ClaimJobRequest) (*ClaimJobResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ClaimJob not implemented")
+}
+func (UnimplementedWorkerRegistryServer) RenewJobLease(context.Context, *RenewJobLeaseRequest) (*RenewJobLeaseResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RenewJobLease not implemented")
 }
 func (UnimplementedWorkerRegistryServer) mustEmbedUnimplementedWorkerRegistryServer() {}
 func (UnimplementedWorkerRegistryServer) testEmbeddedByValue()                        {}
@@ -130,6 +162,42 @@ func _WorkerRegistry_StreamHeartbeat_Handler(srv interface{}, stream grpc.Server
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type WorkerRegistry_StreamHeartbeatServer = grpc.ClientStreamingServer[HeartbeatRequest, HeartbeatResponse]
 
+func _WorkerRegistry_ClaimJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ClaimJobRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerRegistryServer).ClaimJob(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerRegistry_ClaimJob_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerRegistryServer).ClaimJob(ctx, req.(*ClaimJobRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _WorkerRegistry_RenewJobLease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RenewJobLeaseRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerRegistryServer).RenewJobLease(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerRegistry_RenewJobLease_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerRegistryServer).RenewJobLease(ctx, req.(*RenewJobLeaseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // WorkerRegistry_ServiceDesc is the grpc.ServiceDesc for WorkerRegistry service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -140,6 +208,14 @@ var WorkerRegistry_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RegisterWorker",
 			Handler:    _WorkerRegistry_RegisterWorker_Handler,
+		},
+		{
+			MethodName: "ClaimJob",
+			Handler:    _WorkerRegistry_ClaimJob_Handler,
+		},
+		{
+			MethodName: "RenewJobLease",
+			Handler:    _WorkerRegistry_RenewJobLease_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

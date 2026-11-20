@@ -141,3 +141,86 @@ func (h *schedulerHandler) StreamHeartbeat(stream pb.WorkerRegistry_StreamHeartb
 		})
 	}
 }
+
+// ClaimJob validates and delegates a job attempt claim from a worker.
+func (h *schedulerHandler) ClaimJob(ctx context.Context, req *pb.ClaimJobRequest) (*pb.ClaimJobResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request cannot be nil")
+	}
+
+	jobID := strings.TrimSpace(req.GetJobId())
+	if jobID == "" {
+		return nil, status.Error(codes.InvalidArgument, "job_id is required")
+	}
+
+	workerID := strings.TrimSpace(req.GetWorkerId())
+	if workerID == "" {
+		return nil, status.Error(codes.InvalidArgument, "worker_id is required")
+	}
+
+	leaseDuration := time.Duration(req.GetLeaseDurationSeconds()) * time.Second
+	if leaseDuration <= 0 {
+		leaseDuration = 30 * time.Second
+	}
+
+	claimed, attempt, expiry, err := h.schedulerUseCase.ClaimJob(ctx, jobID, workerID, leaseDuration)
+	if err != nil {
+		h.logger.Error("Failed to claim job in usecase", "job_id", jobID, "worker_id", workerID, "error", err)
+		return nil, status.Errorf(codes.Internal, "claim job failed: %v", err)
+	}
+
+	if !claimed {
+		return &pb.ClaimJobResponse{
+			Success: false,
+			Message: "Job already claimed by another worker or not in assignable status",
+		}, nil
+	}
+
+	return &pb.ClaimJobResponse{
+		Success:         true,
+		Message:         "Job claimed successfully",
+		Attempt:         int32(attempt),
+		LeaseExpiryUnix: expiry.Unix(),
+	}, nil
+}
+
+// RenewJobLease validates and delegates a lease renewal request from a worker.
+func (h *schedulerHandler) RenewJobLease(ctx context.Context, req *pb.RenewJobLeaseRequest) (*pb.RenewJobLeaseResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request cannot be nil")
+	}
+
+	jobID := strings.TrimSpace(req.GetJobId())
+	if jobID == "" {
+		return nil, status.Error(codes.InvalidArgument, "job_id is required")
+	}
+
+	workerID := strings.TrimSpace(req.GetWorkerId())
+	if workerID == "" {
+		return nil, status.Error(codes.InvalidArgument, "worker_id is required")
+	}
+
+	leaseDuration := time.Duration(req.GetLeaseDurationSeconds()) * time.Second
+	if leaseDuration <= 0 {
+		leaseDuration = 30 * time.Second
+	}
+
+	renewed, expiry, err := h.schedulerUseCase.RenewJobLease(ctx, jobID, workerID, leaseDuration)
+	if err != nil {
+		h.logger.Error("Failed to renew job lease in usecase", "job_id", jobID, "worker_id", workerID, "error", err)
+		return nil, status.Errorf(codes.Internal, "renew job lease failed: %v", err)
+	}
+
+	if !renewed {
+		return &pb.RenewJobLeaseResponse{
+			Success: false,
+			Message: "Job lease expired or assigned to different worker",
+		}, nil
+	}
+
+	return &pb.RenewJobLeaseResponse{
+		Success:         true,
+		Message:         "Job lease renewed successfully",
+		LeaseExpiryUnix: expiry.Unix(),
+	}, nil
+}

@@ -14,6 +14,8 @@ import (
 type Client interface {
 	RegisterWorker(ctx context.Context, req *pb.RegisterWorkerRequest) (*pb.RegisterWorkerResponse, error)
 	StreamHeartbeat(ctx context.Context) (pb.WorkerRegistry_StreamHeartbeatClient, error)
+	ClaimJob(ctx context.Context, req *pb.ClaimJobRequest) (*pb.ClaimJobResponse, error)
+	RenewJobLease(ctx context.Context, req *pb.RenewJobLeaseRequest) (*pb.RenewJobLeaseResponse, error)
 	Close() error
 }
 
@@ -63,6 +65,24 @@ func (c *grpcClient) StreamHeartbeat(ctx context.Context) (pb.WorkerRegistry_Str
 		return nil, fmt.Errorf("failed to open heartbeat stream via gRPC: %w", err)
 	}
 	return stream, nil
+}
+
+// ClaimJob sends a request to claim a job attempt with a lease.
+func (c *grpcClient) ClaimJob(ctx context.Context, req *pb.ClaimJobRequest) (*pb.ClaimJobResponse, error) {
+	resp, err := c.client.ClaimJob(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to claim job via gRPC: %w", err)
+	}
+	return resp, nil
+}
+
+// RenewJobLease sends a request to renew the lease for an active job attempt.
+func (c *grpcClient) RenewJobLease(ctx context.Context, req *pb.RenewJobLeaseRequest) (*pb.RenewJobLeaseResponse, error) {
+	resp, err := c.client.RenewJobLease(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to renew job lease via gRPC: %w", err)
+	}
+	return resp, nil
 }
 
 // Close closes the underlying gRPC connection.

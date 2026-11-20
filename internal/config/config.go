@@ -19,6 +19,7 @@ type SchedulerConfig struct {
 	LogFormat             string
 	RetryEnabled          bool
 	MaxRetryAttempts      int
+	OutboxMaxRetries      int
 }
 
 // WorkerConfig holds configuration settings for the worker service.
@@ -48,6 +49,7 @@ func LoadSchedulerConfig() *SchedulerConfig {
 		LogFormat:             getEnv("LOG_FORMAT", "text"),
 		RetryEnabled:          getEnvAsBool("RETRY_ENABLED", true),
 		MaxRetryAttempts:      getEnvAsInt("MAX_RETRY_ATTEMPTS", 3),
+		OutboxMaxRetries:      getEnvAsInt("OUTBOX_MAX_RETRIES", 5),
 	}
 }
 

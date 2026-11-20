@@ -55,13 +55,25 @@ func (m *mockSchedulerUseCase) ReapStaleWorkers(ctx context.Context, timeout tim
 	return nil, nil
 }
 
+func (m *mockSchedulerUseCase) ClaimJob(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (bool, int, time.Time, error) {
+	return false, 0, time.Time{}, nil
+}
+
+func (m *mockSchedulerUseCase) RenewJobLease(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (bool, time.Time, error) {
+	return false, time.Time{}, nil
+}
+
+func (m *mockSchedulerUseCase) RecoverExpiredLeases(ctx context.Context) error {
+	return nil
+}
+
 type mockHeartbeatStream struct {
 	grpc.ServerStream
-	ctx       context.Context
-	requests  []*pb.HeartbeatRequest
-	reqIdx    int
+	ctx         context.Context
+	requests    []*pb.HeartbeatRequest
+	reqIdx      int
 	terminalErr error
-	closedResp *pb.HeartbeatResponse
+	closedResp  *pb.HeartbeatResponse
 }
 
 func (s *mockHeartbeatStream) Context() context.Context {

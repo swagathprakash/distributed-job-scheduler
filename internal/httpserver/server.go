@@ -13,6 +13,7 @@ import (
 	"github.com/swagathprakash/distributed-job-scheduler/internal/db"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/kafka"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/repository"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/worker_registry"
 )
 
@@ -28,21 +29,23 @@ type Config struct {
 	DB           db.DB
 	KafkaBrokers string
 	Registry     worker_registry.Registry
+	OutboxRepo   repository.OutboxRepository
 	Config       *config.SchedulerConfig
 	Logger       logger.Logger
 	StartTime    time.Time
 }
 
 type httpServer struct {
-	server    *http.Server
-	listener  net.Listener
-	port      int
-	db        db.DB
-	brokers   string
-	registry  worker_registry.Registry
-	cfg       *config.SchedulerConfig
-	logger    logger.Logger
-	startTime time.Time
+	server     *http.Server
+	listener   net.Listener
+	port       int
+	db         db.DB
+	brokers    string
+	registry   worker_registry.Registry
+	outboxRepo repository.OutboxRepository
+	cfg        *config.SchedulerConfig
+	logger     logger.Logger
+	startTime  time.Time
 }
 
 // StatusResponse is the payload returned by the /status endpoint.
@@ -56,8 +59,24 @@ type StatusResponse struct {
 	Database      DatabaseStatus      `json:"database"`
 	Kafka         KafkaStatus         `json:"kafka"`
 	Workers       WorkersStatus       `json:"workers"`
+	Outbox        OutboxStatus        `json:"outbox"`
 	Configuration ConfigurationStatus `json:"configuration"`
 	AWSFreeTier   AWSFreeTierStatus   `json:"aws_free_tier"`
+}
+
+// OutboxStatus reports stranded events exceeding max retry attempts for manual investigation.
+type OutboxStatus struct {
+	StrandedCount int                 `json:"stranded_count"`
+	Stranded      []StrandedEventInfo `json:"stranded,omitempty"`
+}
+
+// StrandedEventInfo summarizes an outbox event that exceeded retry limits.
+type StrandedEventInfo struct {
+	ID          string `json:"id"`
+	AggregateID string `json:"aggregate_id"`
+	Topic       string `json:"topic"`
+	RetryCount  int    `json:"retry_count"`
+	LastError   string `json:"last_error,omitempty"`
 }
 
 // DatabaseStatus contains connection and health information for PostgreSQL.
@@ -108,14 +127,15 @@ func New(cfg Config) (Server, error) {
 	}
 
 	s := &httpServer{
-		listener:  lis,
-		port:      cfg.Port,
-		db:        cfg.DB,
-		brokers:   cfg.KafkaBrokers,
-		registry:  cfg.Registry,
-		cfg:       cfg.Config,
-		logger:    cfg.Logger,
-		startTime: cfg.StartTime,
+		listener:   lis,
+		port:       cfg.Port,
+		db:         cfg.DB,
+		brokers:    cfg.KafkaBrokers,
+		registry:   cfg.Registry,
+		outboxRepo: cfg.OutboxRepo,
+		cfg:        cfg.Config,
+		logger:     cfg.Logger,
+		startTime:  cfg.StartTime,
 	}
 
 	mux := http.NewServeMux()
@@ -206,7 +226,38 @@ func (s *httpServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Workers:     workers,
 	}
 
-	// 4. Determine overall service status and HTTP response code
+	// 4. Outbox Stranded Events Status
+	outboxStatus := OutboxStatus{}
+	if s.outboxRepo != nil {
+		outboxCtx, cancelOutbox := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancelOutbox()
+		maxRetries := 5
+		if s.cfg != nil && s.cfg.OutboxMaxRetries > 0 {
+			maxRetries = s.cfg.OutboxMaxRetries
+		}
+		if count, err := s.outboxRepo.CountStranded(outboxCtx, maxRetries); err == nil {
+			outboxStatus.StrandedCount = count
+			if count > 0 {
+				if events, err := s.outboxRepo.FetchStranded(outboxCtx, maxRetries, 10); err == nil {
+					for _, e := range events {
+						lastErr := ""
+						if e.LastError != nil {
+							lastErr = *e.LastError
+						}
+						outboxStatus.Stranded = append(outboxStatus.Stranded, StrandedEventInfo{
+							ID:          e.ID,
+							AggregateID: e.AggregateID,
+							Topic:       e.Topic,
+							RetryCount:  e.RetryCount,
+							LastError:   lastErr,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	// 5. Determine overall service status and HTTP response code
 	overallStatus := "healthy"
 	statusCode := http.StatusOK
 	if dbErr != nil && kafkaErr != nil {
@@ -227,6 +278,7 @@ func (s *httpServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Database:  dbStatus,
 		Kafka:     kafkaStatus,
 		Workers:   workersStatus,
+		Outbox:    outboxStatus,
 		Configuration: ConfigurationStatus{
 			GRPCPort:           s.cfg.GRPCPort,
 			HTTPPort:           s.cfg.HTTPPort,

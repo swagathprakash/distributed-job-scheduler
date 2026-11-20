@@ -48,6 +48,9 @@ type SchedulerUseCase interface {
 	RecordHeartbeat(ctx context.Context, input HeartbeatInput) error
 	MarkWorkerDead(ctx context.Context, workerID string) error
 	ReapStaleWorkers(ctx context.Context, timeout time.Duration) ([]worker_registry.WorkerInfo, error)
+	ClaimJob(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (claimed bool, attempt int, leaseExpiry time.Time, err error)
+	RenewJobLease(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (renewed bool, leaseExpiry time.Time, err error)
+	RecoverExpiredLeases(ctx context.Context) error
 }
 
 // RetryConfig holds parameters for scheduler job retry behavior.
@@ -597,4 +600,182 @@ func (u *schedulerUseCase) ReapStaleWorkers(ctx context.Context, timeout time.Du
 	}
 
 	return pruned, nil
+}
+
+// ClaimJob handles worker requests to claim a job attempt with a lease.
+// Safe against concurrent workers claiming the same attempt.
+func (u *schedulerUseCase) ClaimJob(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (bool, int, time.Time, error) {
+	if jobID == "" || workerID == "" {
+		return false, 0, time.Time{}, errors.New("job_id and worker_id are required")
+	}
+	if leaseDuration <= 0 {
+		leaseDuration = 30 * time.Second
+	}
+
+	claimed, attempt, leaseExpiry, err := u.jobRepo.ClaimJob(ctx, nil, jobID, workerID, leaseDuration)
+	if err != nil {
+		u.logger.Error("Error claiming job", "job_id", jobID, "worker_id", workerID, "error", err)
+		return false, 0, time.Time{}, err
+	}
+
+	if claimed {
+		u.logger.Info("Job successfully claimed by worker",
+			"job_id", jobID,
+			"worker_id", workerID,
+			"attempt", attempt,
+			"lease_expiry", leaseExpiry,
+		)
+	} else {
+		u.logger.Warn("Claim job denied; job already has active lease or is not in assignable status",
+			"job_id", jobID,
+			"worker_id", workerID,
+		)
+	}
+
+	return claimed, attempt, leaseExpiry, nil
+}
+
+// RenewJobLease handles periodic lease renewal from the worker currently executing a job.
+func (u *schedulerUseCase) RenewJobLease(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (bool, time.Time, error) {
+	if jobID == "" || workerID == "" {
+		return false, time.Time{}, errors.New("job_id and worker_id are required")
+	}
+	if leaseDuration <= 0 {
+		leaseDuration = 30 * time.Second
+	}
+
+	renewed, leaseExpiry, err := u.jobRepo.RenewLease(ctx, nil, jobID, workerID, leaseDuration)
+	if err != nil {
+		u.logger.Error("Error renewing job lease", "job_id", jobID, "worker_id", workerID, "error", err)
+		return false, time.Time{}, err
+	}
+
+	if renewed {
+		u.logger.Debug("Job lease successfully renewed",
+			"job_id", jobID,
+			"worker_id", workerID,
+			"lease_expiry", leaseExpiry,
+		)
+	} else {
+		u.logger.Warn("Renew lease denied; lease expired or assigned to different worker",
+			"job_id", jobID,
+			"worker_id", workerID,
+		)
+	}
+
+	return renewed, leaseExpiry, nil
+}
+
+// RecoverExpiredLeases finds jobs with expired leases and retries or fails them.
+// Retries are dispatched through the existing transactional outbox pattern.
+func (u *schedulerUseCase) RecoverExpiredLeases(ctx context.Context) error {
+	now := time.Now().UTC()
+	leases, err := u.jobRepo.FetchExpiredLeases(ctx, now, 50)
+	if err != nil {
+		return fmt.Errorf("failed to fetch expired leases: %w", err)
+	}
+
+	for _, l := range leases {
+		if l.Attempt >= u.retryConfig.MaxAttempts {
+			// Retry limit exhausted: mark job as terminal FAILED
+			err := u.db.ExecTx(ctx, func(tx *sql.Tx) error {
+				query := `
+					UPDATE jobs
+					SET status = 'FAILED', assigned_worker = NULL, lease_expiry = NULL, updated_at = $1
+					WHERE job_id = $2 AND status = 'ASSIGNED' AND lease_expiry IS NOT NULL AND lease_expiry < $1
+				`
+				exec := u.db.GetExecutor(tx)
+				res, err := exec.ExecContext(ctx, query, time.Now().UTC(), l.JobID)
+				if err != nil {
+					return err
+				}
+				rows, _ := res.RowsAffected()
+				if rows > 0 {
+					u.logger.Warn("Job lease expired and max retry attempts reached; marked job as FAILED",
+						"job_id", l.JobID,
+						"attempt", l.Attempt,
+						"max_attempts", u.retryConfig.MaxAttempts,
+						"assigned_worker", l.AssignedWorker,
+					)
+				}
+				return nil
+			})
+			if err != nil {
+				u.logger.Error("Failed to mark expired job as FAILED", "job_id", l.JobID, "error", err)
+			}
+			continue
+		}
+
+		// Retries remaining: retry expired job via transactional outbox
+		nextAttempt := l.Attempt + 1
+		topic := kafka.CapabilityTopic(l.JobType)
+		assignment := kafka.JobAssignmentMessage{
+			JobID:      l.JobID,
+			JobType:    l.JobType,
+			Payload:    l.Payload,
+			Attempt:    nextAttempt,
+			AssignedAt: time.Now().UTC(),
+		}
+		if err := assignment.Validate(); err != nil {
+			u.logger.Error("Constructed invalid assignment message during lease recovery", "job_id", l.JobID, "error", err)
+			continue
+		}
+
+		assignmentBytes, err := json.Marshal(assignment)
+		if err != nil {
+			u.logger.Error("Failed to marshal assignment message during lease recovery", "job_id", l.JobID, "error", err)
+			continue
+		}
+
+		// Ensure capability topic exists before outbox event
+		if u.kafkaBrokers != "" {
+			topicCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			_ = kafka.EnsureTopics(topicCtx, u.kafkaBrokers, []string{topic}, kafka.TopicConfig{
+				NumPartitions:     3,
+				ReplicationFactor: 1,
+			})
+			cancel()
+		}
+
+		recoverNow := time.Now().UTC()
+		err = u.db.ExecTx(ctx, func(tx *sql.Tx) error {
+			// Conditionally update job for next attempt only if still ASSIGNED with expired lease
+			query := `
+				UPDATE jobs
+				SET status = 'ASSIGNED', attempt = $1, assigned_worker = NULL, worker_id = NULL,
+				    attempt_started_at = NULL, lease_expiry = NULL, updated_at = $2
+				WHERE job_id = $3 AND status = 'ASSIGNED' AND lease_expiry IS NOT NULL AND lease_expiry < $2
+			`
+			exec := u.db.GetExecutor(tx)
+			res, err := exec.ExecContext(ctx, query, nextAttempt, recoverNow, l.JobID)
+			if err != nil {
+				return fmt.Errorf("failed to update job state for recovery retry: %w", err)
+			}
+			rows, _ := res.RowsAffected()
+			if rows == 0 {
+				// Concurrently claimed, completed, or recovered
+				return nil
+			}
+
+			// Insert outbox event in the SAME transaction
+			if u.outboxRepo != nil {
+				if err := u.outboxRepo.CreateEvent(ctx, tx, "job", l.JobID, topic, assignmentBytes); err != nil {
+					return fmt.Errorf("failed to create outbox event for recovery retry: %w", err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			u.logger.Error("Failed to recover expired job lease", "job_id", l.JobID, "error", err)
+		} else {
+			u.logger.Info("Successfully recovered expired job lease; re-dispatched via outbox",
+				"job_id", l.JobID,
+				"previous_attempt", l.Attempt,
+				"next_attempt", nextAttempt,
+				"topic", topic,
+			)
+		}
+	}
+
+	return nil
 }

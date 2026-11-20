@@ -17,6 +17,7 @@ import (
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/outbox"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/reaper"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/recovery"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/repository"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/usecase"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/worker_registry"
@@ -102,6 +103,16 @@ func main() {
 		},
 	})
 
+	// Run initial job lease recovery on scheduler startup
+	log.Info("Running initial job lease recovery on startup...")
+	startupRecoverCtx, cancelStartupRecover := context.WithTimeout(ctx, 10*time.Second)
+	if err := schedulerUseCase.RecoverExpiredLeases(startupRecoverCtx); err != nil {
+		log.Error("Initial job lease recovery on startup encountered an error", "error", err)
+	} else {
+		log.Info("Initial job lease recovery on startup completed successfully")
+	}
+	cancelStartupRecover()
+
 	// 4. Initialize Scheduler gRPC Handler & Server
 	handler := handlers.NewSchedulerHandler(handlers.HandlerConfig{
 		SchedulerUseCase: schedulerUseCase,
@@ -124,6 +135,7 @@ func main() {
 		DB:           dbConn,
 		KafkaBrokers: cfg.KafkaBrokers,
 		Registry:     inMemoryRegistry,
+		OutboxRepo:   outboxRepo,
 		Config:       cfg,
 		Logger:       log,
 		StartTime:    startTime,
@@ -162,6 +174,7 @@ func main() {
 		Logger:       log,
 		PollInterval: 2 * time.Second,
 		BatchSize:    50,
+		MaxRetries:   cfg.OutboxMaxRetries,
 	})
 
 	// Start gRPC server in background
@@ -204,6 +217,14 @@ func main() {
 		Logger:           log,
 	})
 	go workerReaper.Start(ctx)
+
+	// 10. Initialize Job Lease Recovery Background Service
+	leaseRecovery := recovery.New(recovery.Config{
+		SchedulerUseCase: schedulerUseCase,
+		CheckInterval:    5 * time.Second,
+		Logger:           log,
+	})
+	go leaseRecovery.Start(ctx)
 
 	<-ctx.Done()
 	log.Info("Shutdown signal received, shutting down scheduler gracefully...")

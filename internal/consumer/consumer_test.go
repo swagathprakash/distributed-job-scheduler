@@ -89,6 +89,15 @@ func (m *mockSchedulerUseCase) MarkWorkerDead(ctx context.Context, workerID stri
 func (m *mockSchedulerUseCase) ReapStaleWorkers(ctx context.Context, timeout time.Duration) ([]worker_registry.WorkerInfo, error) {
 	return nil, nil
 }
+func (m *mockSchedulerUseCase) ClaimJob(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (bool, int, time.Time, error) {
+	return false, 0, time.Time{}, nil
+}
+func (m *mockSchedulerUseCase) RenewJobLease(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (bool, time.Time, error) {
+	return false, time.Time{}, nil
+}
+func (m *mockSchedulerUseCase) RecoverExpiredLeases(ctx context.Context) error {
+	return nil
+}
 
 func TestSubmissionConsumer_RecoversAfterTransientFetchErrors(t *testing.T) {
 	mockC := &mockKafkaConsumer{

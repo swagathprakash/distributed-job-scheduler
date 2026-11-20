@@ -15,9 +15,9 @@ import (
 )
 
 type mockReaperUseCase struct {
-	mu           sync.Mutex
-	reapCalls    int
-	lastTimeout  time.Duration
+	mu          sync.Mutex
+	reapCalls   int
+	lastTimeout time.Duration
 }
 
 func (m *mockReaperUseCase) RegisterWorker(ctx context.Context, input usecase.RegisterWorkerInput) error {
@@ -50,6 +50,18 @@ func (m *mockReaperUseCase) ReapStaleWorkers(ctx context.Context, timeout time.D
 	m.reapCalls++
 	m.lastTimeout = timeout
 	return nil, nil
+}
+
+func (m *mockReaperUseCase) ClaimJob(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (bool, int, time.Time, error) {
+	return false, 0, time.Time{}, nil
+}
+
+func (m *mockReaperUseCase) RenewJobLease(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (bool, time.Time, error) {
+	return false, time.Time{}, nil
+}
+
+func (m *mockReaperUseCase) RecoverExpiredLeases(ctx context.Context) error {
+	return nil
 }
 
 func TestReaper_PeriodicCycle(t *testing.T) {

@@ -7,6 +7,8 @@ option go_package = "github.com/swagathprakash/distributed-job-scheduler/proto";
 service WorkerRegistry {
   rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
   rpc StreamHeartbeat(stream HeartbeatRequest) returns (HeartbeatResponse);
+  rpc ClaimJob(ClaimJobRequest) returns (ClaimJobResponse);
+  rpc RenewJobLease(RenewJobLeaseRequest) returns (RenewJobLeaseResponse);
 }
 
 message RegisterWorkerRequest {
@@ -35,4 +37,29 @@ message HeartbeatRequest {
 message HeartbeatResponse {
   bool acknowledged = 1;
   string message = 2;
+}
+
+message ClaimJobRequest {
+  string job_id = 1;
+  string worker_id = 2;
+  int64 lease_duration_seconds = 3;
+}
+
+message ClaimJobResponse {
+  bool success = 1;
+  string message = 2;
+  int32 attempt = 3;
+  int64 lease_expiry_unix = 4;
+}
+
+message RenewJobLeaseRequest {
+  string job_id = 1;
+  string worker_id = 2;
+  int64 lease_duration_seconds = 3;
+}
+
+message RenewJobLeaseResponse {
+  bool success = 1;
+  string message = 2;
+  int64 lease_expiry_unix = 3;
 }
