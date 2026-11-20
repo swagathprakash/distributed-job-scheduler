@@ -15,3 +15,15 @@ A simple, learning-first distributed job scheduler written in Go.
 - `internal/config`: Environment and application configuration handling.
 - `internal/logger`: Structured logging interface wrapping `log/slog`.
 - `proto/`: Protocol Buffer definitions for gRPC communication.
+
+## CI/CD
+
+- `jenkins/Jenkinsfile`: application pipeline. Runs `gofmt`, `go vet`, and
+  `go test ./...`, builds and pushes the scheduler image to ECR, deploys to
+  EC2, verifies `/health`, and rolls back to the previous image on failure.
+- `jenkins/Jenkinsfile.migrate`: migration-only pipeline. Applies pending
+  Goose migrations through the `scheduler-migrations` Jenkins job without
+  rebuilding or redeploying the scheduler.
+
+See `docs/JENKINS_VERIFICATION.md` for the step-by-step verification guide
+and `.guide/DEPLOYMENT_GUIDE.md` for the full deployment procedure.

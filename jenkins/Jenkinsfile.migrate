@@ -1,0 +1,139 @@
+pipeline {
+    agent any
+
+    options {
+        disableConcurrentBuilds()
+    }
+
+    parameters {
+        choice(
+            name: 'MIGRATION_ACTION',
+            choices: ['up', 'status', 'version'],
+            description: 'Goose action to run. Use "up" to apply all pending migrations. This pipeline never builds or deploys the scheduler.'
+        )
+    }
+
+    environment {
+        EC2_SSH_CREDENTIAL = 'ec2-ssh-key'
+        EC2_HOST           = credentials('ec2-host-ip')
+        EC2_USER           = 'ec2-user'
+        DEPLOY_DIR         = '/home/ec2-user/scheduler'
+        NETWORK_NAME       = 'scheduler_default'
+        GOOSE_IMAGE        = 'ghcr.io/pressly/goose:v3.30.1'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                echo "=== Checking out commit: ${env.GIT_COMMIT} ==="
+                echo "Branch: ${env.GIT_BRANCH}"
+            }
+        }
+
+        stage('Validate Migration Files') {
+            steps {
+                sh '''
+                    set -e
+
+                    test -d migrations
+
+                    if ! ls migrations/*.sql >/dev/null 2>&1; then
+                        echo "No migration files found in migrations/"
+                        exit 1
+                    fi
+
+                    echo "Migration files to deploy:"
+                    ls -1 migrations/*.sql
+                '''
+            }
+        }
+
+        stage('Run Database Migration') {
+            steps {
+                withCredentials([
+                    file(credentialsId: 'scheduler-env', variable: 'SCHEDULER_ENV_FILE'),
+                    sshUserPrivateKey(
+                        credentialsId: "${EC2_SSH_CREDENTIAL}",
+                        keyFileVariable: 'SSH_KEY'
+                    )
+                ]) {
+                    script {
+                        echo "=== Preparing migration files on EC2: ${EC2_HOST} ==="
+
+                        sh """
+                            ssh -i \$SSH_KEY \
+                                -o StrictHostKeyChecking=no \
+                                ${EC2_USER}@${EC2_HOST} \
+                                'mkdir -p ${DEPLOY_DIR}/migrations'
+
+                            scp -i \$SSH_KEY \
+                                -o StrictHostKeyChecking=no \
+                                migrations/*.sql \
+                                ${EC2_USER}@${EC2_HOST}:${DEPLOY_DIR}/migrations/
+
+                            scp -i \$SSH_KEY \
+                                -o StrictHostKeyChecking=no \
+                                \$SCHEDULER_ENV_FILE \
+                                ${EC2_USER}@${EC2_HOST}:${DEPLOY_DIR}/migration.env
+                        """
+
+                        echo "=== Running Goose action: ${params.MIGRATION_ACTION} ==="
+
+                        sh """
+                            ssh -i \$SSH_KEY \
+                                -o StrictHostKeyChecking=no \
+                                ${EC2_USER}@${EC2_HOST} '
+                                    set -e
+
+                                    echo "=== Verifying Docker network: ${NETWORK_NAME} ==="
+                                    docker network inspect ${NETWORK_NAME} >/dev/null
+
+                                    echo "=== Loading database configuration from migration.env ==="
+                                    set -a
+                                    . ${DEPLOY_DIR}/migration.env
+                                    set +a
+
+                                    : "\${DATABASE_URL:?DATABASE_URL is not set in migration.env}"
+
+                                    echo "=== Pulling Goose image: ${GOOSE_IMAGE} ==="
+                                    docker pull ${GOOSE_IMAGE}
+
+                                    echo "=== Running migration action: ${params.MIGRATION_ACTION} ==="
+                                    docker run --rm \
+                                        --network ${NETWORK_NAME} \
+                                        -v ${DEPLOY_DIR}/migrations:/migrations \
+                                        -e GOOSE_DRIVER=postgres \
+                                        -e GOOSE_DBSTRING="\$DATABASE_URL" \
+                                        ${GOOSE_IMAGE} \
+                                        ${params.MIGRATION_ACTION}
+
+                                    if [ "${params.MIGRATION_ACTION}" = "up" ]; then
+                                        echo "=== Current migration status ==="
+                                        docker run --rm \
+                                            --network ${NETWORK_NAME} \
+                                            -v ${DEPLOY_DIR}/migrations:/migrations \
+                                            -e GOOSE_DRIVER=postgres \
+                                            -e GOOSE_DBSTRING="\$DATABASE_URL" \
+                                            ${GOOSE_IMAGE} \
+                                            status
+                                    fi
+                                '
+                        """
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            echo "Migration pipeline finished with status: ${currentBuild.currentResult}"
+        }
+        success {
+            echo "✅ Migration action '${params.MIGRATION_ACTION}' completed successfully."
+        }
+        failure {
+            echo "❌ Migration action '${params.MIGRATION_ACTION}' failed. The scheduler was not modified."
+        }
+    }
+}

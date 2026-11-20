@@ -1,6 +1,10 @@
 pipeline {
     agent any
 
+    options {
+        disableConcurrentBuilds()
+    }
+
     environment {
         AWS_REGION         = 'ap-southeast-2'
         AWS_ACCOUNT_ID     = credentials('aws-account-id')
@@ -24,9 +28,21 @@ pipeline {
 
         stage('Validate') {
             steps {
-                echo '=== Running Go format and vet checks ==='
-                sh 'go fmt ./...'
-                sh 'go vet ./...'
+                echo '=== Running Go format, vet, and test checks ==='
+                sh '''
+                    set -e
+
+                    go mod download
+
+                    test -z "$(gofmt -l .)" || {
+                        echo "The following Go files need formatting:"
+                        gofmt -l .
+                        exit 1
+                    }
+
+                    go vet ./...
+                    go test -count=1 -timeout=10m ./...
+                '''
                 echo 'Validation passed successfully.'
             }
         }
@@ -82,7 +98,7 @@ pipeline {
                     script {
                         echo "=== Deploying to EC2 Host: ${EC2_HOST} ==="
 
-                        // Copy latest scheduler.env from jenkins credentials to EC2
+                        // Copy latest scheduler.env from Jenkins credentials to EC2
                         sh """
                             scp -i \$SSH_KEY \
                                 -o StrictHostKeyChecking=no \
@@ -90,7 +106,8 @@ pipeline {
                                 ${EC2_USER}@${EC2_HOST}:${DEPLOY_DIR}/scheduler.env
                         """
 
-                        // SSH into EC2, authenticate to ECR, pull image, and restart container
+                        // SSH into EC2, authenticate to ECR, pull image, restart the
+                        // scheduler, verify /health, and roll back on any failure.
                         sh """
                             ssh -i \$SSH_KEY \
                                 -o StrictHostKeyChecking=no \
@@ -104,12 +121,40 @@ pipeline {
                                     echo "=== Pulling image: ${IMAGE_NAME} ==="
                                     docker pull ${IMAGE_NAME}
 
+                                    PREVIOUS_IMAGE="\$(docker inspect -f "{{.Config.Image}}" scheduler 2>/dev/null || true)"
+                                    if [ -n "\$PREVIOUS_IMAGE" ]; then
+                                        echo "=== Previous image: \$PREVIOUS_IMAGE ==="
+                                        echo "\$PREVIOUS_IMAGE" > ${DEPLOY_DIR}/previous_image
+                                    fi
+
+                                    rollback_previous() {
+                                        if [ -z "\$PREVIOUS_IMAGE" ]; then
+                                            echo "=== No previous image available for rollback ==="
+                                            return 1
+                                        fi
+
+                                        echo "=== Rolling back to \$PREVIOUS_IMAGE ==="
+                                        docker rm -f scheduler || true
+                                        docker run -d \
+                                            --name scheduler \
+                                            --network scheduler_default \
+                                            -p 50051:50051 \
+                                            -p 8081:8081 \
+                                            --restart unless-stopped \
+                                            --env-file ${DEPLOY_DIR}/scheduler.env \
+                                            --log-driver awslogs \
+                                            --log-opt awslogs-region=${AWS_REGION} \
+                                            --log-opt awslogs-group=/scheduler/app \
+                                            --log-opt awslogs-stream=rollback-${BUILD_NUMBER} \
+                                            "\$PREVIOUS_IMAGE"
+                                    }
+
                                     echo "=== Stopping previous scheduler container ==="
                                     docker stop scheduler || true
                                     docker rm scheduler || true
 
                                     echo "=== Starting updated scheduler container ==="
-                                    docker run -d \
+                                    if ! docker run -d \
                                         --name scheduler \
                                         --network scheduler_default \
                                         -p 50051:50051 \
@@ -120,11 +165,32 @@ pipeline {
                                         --log-opt awslogs-region=${AWS_REGION} \
                                         --log-opt awslogs-group=/scheduler/app \
                                         --log-opt awslogs-stream=${IMAGE_TAG} \
-                                        ${IMAGE_NAME}
+                                        ${IMAGE_NAME}; then
+                                        echo "=== Failed to start new scheduler container ==="
+                                        rollback_previous || true
+                                        exit 1
+                                    fi
 
-                                    echo "=== Verifying container health ==="
-                                    sleep 3
-                                    docker ps | grep scheduler
+                                    echo "=== Waiting for scheduler health check ==="
+                                    HEALTHY=0
+                                    for i in \$(seq 1 30); do
+                                        if curl -fsS --max-time 2 http://127.0.0.1:8081/health >/dev/null; then
+                                            HEALTHY=1
+                                            break
+                                        fi
+                                        echo "Health check attempt \$i/30 failed; retrying in 2s..."
+                                        sleep 2
+                                    done
+
+                                    if [ "\$HEALTHY" -ne 1 ]; then
+                                        echo "=== Scheduler health check failed ==="
+                                        docker logs scheduler --tail 100 || true
+                                        rollback_previous || true
+                                        exit 1
+                                    fi
+
+                                    echo "=== Scheduler is healthy ==="
+                                    docker ps --filter name=scheduler
                                     docker logs scheduler --tail 20
                                 '
                         """
