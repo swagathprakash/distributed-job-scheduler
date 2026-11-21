@@ -11,7 +11,6 @@ import (
 	"github.com/swagathprakash/distributed-job-scheduler/internal/consumer"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/kafka"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
-	"github.com/swagathprakash/distributed-job-scheduler/internal/models"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/usecase"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/worker_registry"
 )
@@ -71,8 +70,8 @@ func (m *mockSchedulerUseCase) ProcessJobSubmission(ctx context.Context, msg kaf
 	m.submissions = append(m.submissions, msg)
 	return nil
 }
-func (m *mockSchedulerUseCase) DispatchJob(ctx context.Context, job models.Job) error {
-	return nil
+func (m *mockSchedulerUseCase) DispatchJob(ctx context.Context, input usecase.DispatchJobInput) (bool, error) {
+	return true, nil
 }
 func (m *mockSchedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobResultMessage) error {
 	m.mu.Lock()

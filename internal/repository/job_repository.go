@@ -15,8 +15,7 @@ import (
 type JobRepository interface {
 	CreateJob(ctx context.Context, tx *sql.Tx, job models.Job) (bool, error)
 	GetJobByID(ctx context.Context, jobID string) (*models.Job, error)
-	UpdateJobStatus(ctx context.Context, tx *sql.Tx, jobID string, status string, attempt int, workerID *string) error
-	UpdateJobStatusIf(ctx context.Context, tx *sql.Tx, jobID string, expectedStatus string, newStatus string, attempt int, workerID *string) (bool, error)
+	UpdateJobStatus(ctx context.Context, tx *sql.Tx, jobID string, expectedStatus string, expectedAttempt int, newStatus string, newAttempt int, workerID *string, leaseExpiry *time.Time, leaseExpiryBefore *time.Time) (bool, error)
 	// Lease tracking for worker disappearance recovery.
 	ClaimJob(ctx context.Context, tx *sql.Tx, jobID string, workerID string, leaseDuration time.Duration) (claimed bool, attempt int, leaseExpiry time.Time, err error)
 	RenewLease(ctx context.Context, tx *sql.Tx, jobID string, workerID string, leaseDuration time.Duration) (renewed bool, leaseExpiry time.Time, err error)
@@ -107,46 +106,42 @@ func (r *jobRepository) GetJobByID(ctx context.Context, jobID string) (*models.J
 	return &j, nil
 }
 
-// UpdateJobStatus updates the status, attempt count, optional worker_id, and updated_at for a job.
-func (r *jobRepository) UpdateJobStatus(ctx context.Context, tx *sql.Tx, jobID string, status string, attempt int, workerID *string) error {
+// UpdateJobStatus updates job status/attempt/worker and lease fields only if the
+// expected status and attempt match. If leaseExpiry is non-nil, lease fields are set for
+// an active assignment; if nil, lease fields are cleared. If leaseExpiryBefore is provided,
+// it also requires the lease to be expired at that timestamp, preventing recovery races.
+// Returns true if the status was updated, false if the current state did not match or job not found.
+func (r *jobRepository) UpdateJobStatus(ctx context.Context, tx *sql.Tx, jobID string, expectedStatus string, expectedAttempt int, newStatus string, newAttempt int, workerID *string, leaseExpiry *time.Time, leaseExpiryBefore *time.Time) (bool, error) {
+	now := time.Now().UTC()
+	var assignedWorker any
+	var attemptStartedAt any
+	var leaseExpiryValue any
+	if leaseExpiry != nil {
+		if workerID == nil || *workerID == "" {
+			return false, fmt.Errorf("workerID is required when setting lease expiry for job %s", jobID)
+		}
+		assignedWorker = *workerID
+		attemptStartedAt = now
+		leaseExpiryValue = leaseExpiry.UTC()
+	}
+
 	query := `
 		UPDATE jobs
-		SET status = $1, attempt = $2, worker_id = $3, updated_at = $4
-		WHERE job_id = $5
+		SET status = $1, attempt = $2, worker_id = $3,
+		    assigned_worker = $4, attempt_started_at = $5, lease_expiry = $6,
+		    updated_at = $7
+		WHERE job_id = $8 AND status = $9 AND attempt = $10
 	`
+	args := []any{newStatus, newAttempt, workerID, assignedWorker, attemptStartedAt, leaseExpiryValue, now, jobID, expectedStatus, expectedAttempt}
+	if leaseExpiryBefore != nil {
+		query += " AND lease_expiry IS NOT NULL AND lease_expiry < $11"
+		args = append(args, leaseExpiryBefore.UTC())
+	}
 
-	now := time.Now().UTC()
 	exec := r.db.GetExecutor(tx)
-	res, err := exec.ExecContext(ctx, query, status, attempt, workerID, now, jobID)
+	res, err := exec.ExecContext(ctx, query, args...)
 	if err != nil {
-		return fmt.Errorf("failed to update job status for %s: %w", jobID, err)
-	}
-
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
-	}
-	if rows == 0 {
-		return fmt.Errorf("job not found: %s", jobID)
-	}
-
-	return nil
-}
-
-// UpdateJobStatusIf updates the job status only if its current status matches expectedStatus.
-// Returns true if the status was updated, false if the current status did not match or job not found.
-func (r *jobRepository) UpdateJobStatusIf(ctx context.Context, tx *sql.Tx, jobID string, expectedStatus string, newStatus string, attempt int, workerID *string) (bool, error) {
-	query := `
-		UPDATE jobs
-		SET status = $1, attempt = $2, worker_id = $3, updated_at = $4
-		WHERE job_id = $5 AND status = $6
-	`
-
-	now := time.Now().UTC()
-	exec := r.db.GetExecutor(tx)
-	res, err := exec.ExecContext(ctx, query, newStatus, attempt, workerID, now, jobID, expectedStatus)
-	if err != nil {
-		return false, fmt.Errorf("failed to update job status for %s from %s to %s: %w", jobID, expectedStatus, newStatus, err)
+		return false, fmt.Errorf("failed to update job status for %s from %s/%d to %s/%d: %w", jobID, expectedStatus, expectedAttempt, newStatus, newAttempt, err)
 	}
 
 	rows, err := res.RowsAffected()

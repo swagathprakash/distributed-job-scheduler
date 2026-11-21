@@ -8,7 +8,6 @@ import (
 
 	"github.com/swagathprakash/distributed-job-scheduler/internal/kafka"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
-	"github.com/swagathprakash/distributed-job-scheduler/internal/models"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/reaper"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/usecase"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/worker_registry"
@@ -28,8 +27,8 @@ func (m *mockReaperUseCase) ProcessJobSubmission(ctx context.Context, msg kafka.
 	return nil
 }
 
-func (m *mockReaperUseCase) DispatchJob(ctx context.Context, job models.Job) error {
-	return nil
+func (m *mockReaperUseCase) DispatchJob(ctx context.Context, input usecase.DispatchJobInput) (bool, error) {
+	return true, nil
 }
 
 func (m *mockReaperUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobResultMessage) error {

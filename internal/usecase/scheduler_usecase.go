@@ -39,11 +39,22 @@ type HeartbeatInput struct {
 	Status             string
 }
 
+// DispatchJobInput holds parameters for an atomic job dispatch/re-dispatch.
+type DispatchJobInput struct {
+	JobID             string
+	JobType           string
+	Payload           json.RawMessage
+	ExpectedStatus    string
+	ExpectedAttempt   int
+	NextAttempt       int
+	LeaseExpiryBefore *time.Time
+}
+
 // SchedulerUseCase defines business logic operations for the scheduler.
 type SchedulerUseCase interface {
 	RegisterWorker(ctx context.Context, input RegisterWorkerInput) error
 	ProcessJobSubmission(ctx context.Context, msg kafka.JobSubmissionMessage) error
-	DispatchJob(ctx context.Context, job models.Job) error
+	DispatchJob(ctx context.Context, input DispatchJobInput) (bool, error)
 	ProcessJobResult(ctx context.Context, msg kafka.JobResultMessage) error
 	RecordHeartbeat(ctx context.Context, input HeartbeatInput) error
 	MarkWorkerDead(ctx context.Context, workerID string) error
@@ -258,123 +269,105 @@ func (u *schedulerUseCase) ProcessJobSubmission(ctx context.Context, msg kafka.J
 	}
 
 	// Dispatch job to capability topic
-	if err := u.DispatchJob(ctx, job); err != nil {
+	dispatched, err := u.DispatchJob(ctx, DispatchJobInput{
+		JobID:           job.JobID,
+		JobType:         job.JobType,
+		Payload:         job.Payload,
+		ExpectedStatus:  "PENDING",
+		ExpectedAttempt: job.Attempt,
+		NextAttempt:     job.Attempt + 1,
+	})
+	if err != nil {
 		u.logger.Error("Failed to dispatch job", "job_id", msg.JobID, "job_type", msg.JobType, "error", err)
 		return fmt.Errorf("failed to dispatch job: %w", err)
+	}
+	if !dispatched {
+		u.logger.Info("Job dispatch skipped because job was not in PENDING state", "job_id", msg.JobID)
 	}
 
 	return nil
 }
 
-// DispatchJob handles routing and dispatching of a job to its capability topic:
-// 1. Determines topic name from job_type (jobs.<job_type>).
-// 2. Checks worker capability availability in registry and logs warning if no workers exist.
-// 3. Ensures capability Kafka topic exists.
-// 4. Atomically updates PostgreSQL state from PENDING to ASSIGNED and queues outbox event in ONE transaction.
-func (u *schedulerUseCase) DispatchJob(ctx context.Context, job models.Job) error {
-	topic := kafka.CapabilityTopic(job.JobType)
+func (u *schedulerUseCase) ensureCapabilityTopic(ctx context.Context, topic string) {
+	if u.kafkaBrokers == "" {
+		return
+	}
+	topicCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := kafka.EnsureTopics(topicCtx, u.kafkaBrokers, []string{topic}, kafka.TopicConfig{
+		NumPartitions:     3,
+		ReplicationFactor: 1,
+	}); err != nil {
+		u.logger.Warn("Failed to ensure Kafka topic before dispatch", "topic", topic, "error", err)
+	}
+}
 
-	// Check worker registry for capability availability
-	workers := u.registry.GetWorkersByCapability(job.JobType)
+func (u *schedulerUseCase) logCapabilityAvailability(jobID, jobType, topic string) {
+	workers := u.registry.GetWorkersByCapability(jobType)
 	if len(workers) == 0 {
 		u.logger.Warn("Dispatching job with no active registered workers for capability",
-			"job_id", job.JobID,
-			"job_type", job.JobType,
+			"job_id", jobID,
+			"job_type", jobType,
 			"topic", topic,
 		)
-	} else {
-		u.logger.Info("Active workers available for job capability",
-			"job_id", job.JobID,
-			"job_type", job.JobType,
-			"topic", topic,
-			"active_workers", len(workers),
-		)
+		return
 	}
+	u.logger.Info("Active workers available for job capability",
+		"job_id", jobID,
+		"job_type", jobType,
+		"topic", topic,
+		"active_workers", len(workers),
+	)
+}
 
-	// Ensure capability topic exists idempotently in Kafka
-	if u.kafkaBrokers != "" {
-		topicCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-
-		if err := kafka.EnsureTopics(topicCtx, u.kafkaBrokers, []string{topic}, kafka.TopicConfig{
-			NumPartitions:     3,
-			ReplicationFactor: 1,
-		}); err != nil {
-			u.logger.Warn("Failed to ensure Kafka topic before dispatch", "topic", topic, "error", err)
-		}
-	}
-
-	nextAttempt := job.Attempt + 1
-	assignedAt := time.Now().UTC()
+// DispatchJob atomically transitions a job to ASSIGNED for the given attempt and
+// inserts an outbox assignment event in the same transaction. A dispatch lease is set so
+// lease-expiry recovery can handle worker disappearance; workers can claim/renew via RPC.
+func (u *schedulerUseCase) DispatchJob(ctx context.Context, input DispatchJobInput) (bool, error) {
+	topic := kafka.CapabilityTopic(input.JobType)
+	u.logCapabilityAvailability(input.JobID, input.JobType, topic)
+	u.ensureCapabilityTopic(ctx, topic)
 
 	assignment := kafka.JobAssignmentMessage{
-		JobID:      job.JobID,
-		JobType:    job.JobType,
-		Payload:    job.Payload,
-		Attempt:    nextAttempt,
-		AssignedAt: assignedAt,
+		JobID:      input.JobID,
+		JobType:    input.JobType,
+		Payload:    input.Payload,
+		Attempt:    input.NextAttempt,
+		AssignedAt: time.Now().UTC(),
 	}
-
 	if err := assignment.Validate(); err != nil {
-		u.logger.Error("Constructed invalid job assignment message", "job_id", job.JobID, "error", err)
-		return fmt.Errorf("invalid assignment message: %w", err)
+		return false, fmt.Errorf("invalid assignment message: %w", err)
 	}
-
 	assignmentBytes, err := json.Marshal(assignment)
 	if err != nil {
-		return fmt.Errorf("failed to marshal assignment for outbox: %w", err)
+		return false, fmt.Errorf("failed to marshal assignment for outbox: %w", err)
 	}
 
-	// Execute BOTH the job status update AND the outbox insert in one atomic DB transaction.
-	// We only transition if the job is currently PENDING to ensure concurrent duplicate dispatches
-	// cannot create multiple outbox events.
+	leaseDuration := 30 * time.Second
+	leaseExpiry := time.Now().UTC().Add(leaseDuration)
+	workerID := "scheduler-dispatch"
+
 	var dispatched bool
 	err = u.db.ExecTx(ctx, func(tx *sql.Tx) error {
-		// Step 1: Update job status from PENDING to ASSIGNED in the transaction
-		updated, err := u.jobRepo.UpdateJobStatusIf(ctx, tx, job.JobID, "PENDING", "ASSIGNED", nextAttempt, nil)
+		updated, err := u.jobRepo.UpdateJobStatus(ctx, tx, input.JobID, input.ExpectedStatus, input.ExpectedAttempt, "ASSIGNED", input.NextAttempt, &workerID, &leaseExpiry, input.LeaseExpiryBefore)
 		if err != nil {
 			return fmt.Errorf("failed to update job status to ASSIGNED: %w", err)
 		}
 		if !updated {
-			u.logger.Warn("Job is no longer in PENDING status; skipping duplicate dispatch and outbox event creation",
-				"job_id", job.JobID,
-			)
 			return nil
 		}
-
-		// Step 2: Write Kafka message payload to outbox table in the SAME transaction
 		if u.outboxRepo != nil {
-			if err := u.outboxRepo.CreateEvent(ctx, tx, "job", job.JobID, topic, assignmentBytes); err != nil {
+			if err := u.outboxRepo.CreateEvent(ctx, tx, "job", input.JobID, topic, assignmentBytes); err != nil {
 				return fmt.Errorf("failed to insert outbox event: %w", err)
 			}
 		}
-
 		dispatched = true
 		return nil
 	})
 	if err != nil {
-		u.logger.Error("Atomic dispatch transaction failed; no state was changed",
-			"job_id", job.JobID,
-			"error", err,
-		)
-		return err
+		return false, err
 	}
-
-	if !dispatched {
-		u.logger.Info("Job dispatch skipped because job was not in PENDING state",
-			"job_id", job.JobID,
-		)
-		return nil
-	}
-
-	u.logger.Info("Dispatch transaction committed: job ASSIGNED and outbox event queued",
-		"job_id", job.JobID,
-		"job_type", job.JobType,
-		"topic", topic,
-		"attempt", nextAttempt,
-	)
-
-	return nil
+	return dispatched, nil
 }
 
 // ProcessJobResult handles worker execution results:
@@ -435,12 +428,24 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 		return nil
 	}
 
-	// If result is for an older attempt, ignore it to prevent out-of-order state corruption
-	if msg.Attempt < existingJob.Attempt {
-		u.logger.Warn("Ignoring result for older attempt",
+	// Only process results for the current attempt of an ASSIGNED job.
+	// Reject older, newer, or mismatched-attempt results to prevent state corruption.
+	if msg.Attempt != existingJob.Attempt {
+		u.logger.Warn("Ignoring result for non-current attempt",
 			"job_id", msg.JobID,
 			"result_attempt", msg.Attempt,
 			"current_attempt", existingJob.Attempt,
+			"job_status", existingJob.Status,
+		)
+		return nil
+	}
+
+	if existingJob.Status != "ASSIGNED" {
+		u.logger.Warn("Ignoring result for job not in ASSIGNED state",
+			"job_id", msg.JobID,
+			"job_status", existingJob.Status,
+			"result_status", msg.Status,
+			"result_attempt", msg.Attempt,
 		)
 		return nil
 	}
@@ -449,13 +454,22 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 
 	// Handle successful execution
 	if msg.Status == "SUCCEEDED" {
-		if err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, "SUCCEEDED", msg.Attempt, &workerID); err != nil {
+		updated, err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, "ASSIGNED", msg.Attempt, "SUCCEEDED", msg.Attempt, &workerID, nil, nil)
+		if err != nil {
 			u.logger.Error("Failed to update job status to SUCCEEDED in DB",
 				"job_id", msg.JobID,
 				"worker_id", workerID,
 				"error", err,
 			)
 			return fmt.Errorf("failed to update job status: %w", err)
+		}
+		if !updated {
+			u.logger.Warn("Job state changed before SUCCEEDED update; ignoring duplicate/stale result",
+				"job_id", msg.JobID,
+				"attempt", msg.Attempt,
+				"worker_id", workerID,
+			)
+			return nil
 		}
 
 		u.logger.Info("Successfully marked job as SUCCEEDED in PostgreSQL",
@@ -472,13 +486,22 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 
 	if !canRetry {
 		// Retries disabled or max attempts reached -> terminal failure
-		if err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, "FAILED", msg.Attempt, &workerID); err != nil {
+		updated, err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, "ASSIGNED", msg.Attempt, "FAILED", msg.Attempt, &workerID, nil, nil)
+		if err != nil {
 			u.logger.Error("Failed to update job status to FAILED in DB",
 				"job_id", msg.JobID,
 				"worker_id", workerID,
 				"error", err,
 			)
 			return fmt.Errorf("failed to update job status: %w", err)
+		}
+		if !updated {
+			u.logger.Warn("Job state changed before FAILED update; ignoring duplicate/stale result",
+				"job_id", msg.JobID,
+				"attempt", msg.Attempt,
+				"worker_id", workerID,
+			)
+			return nil
 		}
 
 		if !u.retryConfig.Enabled {
@@ -498,53 +521,41 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 		return nil
 	}
 
-	// Retry is eligible:
-	// 1. Log retry decision
-	u.logger.Info("Job execution failed but is eligible for retry; returning to PENDING and re-dispatching",
-		"job_id", msg.JobID,
-		"failed_attempt", msg.Attempt,
-		"max_attempts", u.retryConfig.MaxAttempts,
-		"last_worker_id", workerID,
-	)
+	// Retry is eligible: atomically move ASSIGNED(current attempt) -> ASSIGNED(next attempt)
+	// and insert the outbox event in the same transaction.
 
-	// 2. Return retryable job to PENDING in PostgreSQL (worker_id reset to nil)
-	if err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, "PENDING", msg.Attempt, nil); err != nil {
-		u.logger.Error("Failed to reset retryable job to PENDING in DB",
+	retried, err := u.DispatchJob(ctx, DispatchJobInput{
+		JobID:           msg.JobID,
+		JobType:         msg.JobType,
+		Payload:         existingJob.Payload,
+		ExpectedStatus:  "ASSIGNED",
+		ExpectedAttempt: msg.Attempt,
+		NextAttempt:     msg.Attempt + 1,
+	})
+	if err != nil {
+		u.logger.Error("Atomic retry dispatch transaction failed",
 			"job_id", msg.JobID,
+			"attempt", msg.Attempt,
+			"next_attempt", msg.Attempt + 1,
 			"error", err,
 		)
-		return fmt.Errorf("failed to reset job to PENDING for retry: %w", err)
+		return fmt.Errorf("failed to atomically retry job %s: %w", msg.JobID, err)
 	}
-
-	u.logger.Info("Job state reset to PENDING in PostgreSQL for retry",
-		"job_id", msg.JobID,
-		"status", "PENDING",
-		"attempt", msg.Attempt,
-	)
-
-	// 3. Re-dispatch job to worker capability topic (DispatchJob will increment attempt to msg.Attempt + 1 and set state to ASSIGNED)
-	jobToRetry := *existingJob
-	jobToRetry.Attempt = msg.Attempt
-	jobToRetry.Status = "PENDING"
-	jobToRetry.WorkerID = nil
-
-	if err := u.DispatchJob(ctx, jobToRetry); err != nil {
-		u.logger.Error("Failed to re-dispatch retryable job",
+	if !retried {
+		u.logger.Warn("Job state changed before retry dispatch; ignoring duplicate/stale failed result",
 			"job_id", msg.JobID,
-			"job_type", msg.JobType,
-			"next_attempt", msg.Attempt+1,
-			"error", err,
+			"attempt", msg.Attempt,
 		)
-		return fmt.Errorf("failed to re-dispatch retryable job %s: %w", msg.JobID, err)
+		return nil
 	}
 
 	u.logger.Info("Successfully re-dispatched failed job for retry",
 		"job_id", msg.JobID,
 		"job_type", msg.JobType,
-		"attempt", msg.Attempt+1,
+		"attempt", msg.Attempt + 1,
 		"max_attempts", u.retryConfig.MaxAttempts,
+		"last_worker_id", workerID,
 	)
-
 	return nil
 }
 
@@ -564,6 +575,7 @@ func (u *schedulerUseCase) RecordHeartbeat(ctx context.Context, input HeartbeatI
 }
 
 // MarkWorkerDead removes a worker from the in-memory registry and marks it as DEAD in PostgreSQL.
+// It does not requeue jobs; active ASSIGNED jobs recover via lease expiry.
 func (u *schedulerUseCase) MarkWorkerDead(ctx context.Context, workerID string) error {
 	u.registry.RemoveWorker(workerID)
 
@@ -572,7 +584,7 @@ func (u *schedulerUseCase) MarkWorkerDead(ctx context.Context, workerID string) 
 		return fmt.Errorf("failed to mark worker as DEAD: %w", err)
 	}
 
-	u.logger.Warn("Worker marked dead upon disconnect", "worker_id", workerID)
+	u.logger.Warn("Worker marked dead upon disconnect; active jobs will recover via lease expiry", "worker_id", workerID)
 	return nil
 }
 
@@ -676,102 +688,49 @@ func (u *schedulerUseCase) RecoverExpiredLeases(ctx context.Context) error {
 	}
 
 	for _, l := range leases {
-		if l.Attempt >= u.retryConfig.MaxAttempts {
-			// Retry limit exhausted: mark job as terminal FAILED
-			err := u.db.ExecTx(ctx, func(tx *sql.Tx) error {
-				query := `
-					UPDATE jobs
-					SET status = 'FAILED', assigned_worker = NULL, lease_expiry = NULL, updated_at = $1
-					WHERE job_id = $2 AND status = 'ASSIGNED' AND lease_expiry IS NOT NULL AND lease_expiry < $1
-				`
-				exec := u.db.GetExecutor(tx)
-				res, err := exec.ExecContext(ctx, query, time.Now().UTC(), l.JobID)
-				if err != nil {
-					return err
-				}
-				rows, _ := res.RowsAffected()
-				if rows > 0 {
-					u.logger.Warn("Job lease expired and max retry attempts reached; marked job as FAILED",
-						"job_id", l.JobID,
-						"attempt", l.Attempt,
-						"max_attempts", u.retryConfig.MaxAttempts,
-						"assigned_worker", l.AssignedWorker,
-					)
-				}
-				return nil
-			})
+		expiredBefore := now
+		canRetry := u.retryConfig.Enabled && l.Attempt < u.retryConfig.MaxAttempts
+		if !canRetry {
+			updated, err := u.jobRepo.UpdateJobStatus(ctx, nil, l.JobID, "ASSIGNED", l.Attempt, "FAILED", l.Attempt, nil, nil, &expiredBefore)
 			if err != nil {
 				u.logger.Error("Failed to mark expired job as FAILED", "job_id", l.JobID, "error", err)
+				continue
 			}
-			continue
-		}
-
-		// Retries remaining: retry expired job via transactional outbox
-		nextAttempt := l.Attempt + 1
-		topic := kafka.CapabilityTopic(l.JobType)
-		assignment := kafka.JobAssignmentMessage{
-			JobID:      l.JobID,
-			JobType:    l.JobType,
-			Payload:    l.Payload,
-			Attempt:    nextAttempt,
-			AssignedAt: time.Now().UTC(),
-		}
-		if err := assignment.Validate(); err != nil {
-			u.logger.Error("Constructed invalid assignment message during lease recovery", "job_id", l.JobID, "error", err)
-			continue
-		}
-
-		assignmentBytes, err := json.Marshal(assignment)
-		if err != nil {
-			u.logger.Error("Failed to marshal assignment message during lease recovery", "job_id", l.JobID, "error", err)
-			continue
-		}
-
-		// Ensure capability topic exists before outbox event
-		if u.kafkaBrokers != "" {
-			topicCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			_ = kafka.EnsureTopics(topicCtx, u.kafkaBrokers, []string{topic}, kafka.TopicConfig{
-				NumPartitions:     3,
-				ReplicationFactor: 1,
-			})
-			cancel()
-		}
-
-		recoverNow := time.Now().UTC()
-		err = u.db.ExecTx(ctx, func(tx *sql.Tx) error {
-			// Conditionally update job for next attempt only if still ASSIGNED with expired lease
-			query := `
-				UPDATE jobs
-				SET status = 'ASSIGNED', attempt = $1, assigned_worker = NULL, worker_id = NULL,
-				    attempt_started_at = NULL, lease_expiry = NULL, updated_at = $2
-				WHERE job_id = $3 AND status = 'ASSIGNED' AND lease_expiry IS NOT NULL AND lease_expiry < $2
-			`
-			exec := u.db.GetExecutor(tx)
-			res, err := exec.ExecContext(ctx, query, nextAttempt, recoverNow, l.JobID)
-			if err != nil {
-				return fmt.Errorf("failed to update job state for recovery retry: %w", err)
-			}
-			rows, _ := res.RowsAffected()
-			if rows == 0 {
-				// Concurrently claimed, completed, or recovered
-				return nil
-			}
-
-			// Insert outbox event in the SAME transaction
-			if u.outboxRepo != nil {
-				if err := u.outboxRepo.CreateEvent(ctx, tx, "job", l.JobID, topic, assignmentBytes); err != nil {
-					return fmt.Errorf("failed to create outbox event for recovery retry: %w", err)
+			if updated {
+				reason := "max retry attempts reached"
+				if !u.retryConfig.Enabled {
+					reason = "retries disabled"
 				}
+				u.logger.Warn("Job lease expired; marked job as FAILED",
+					"job_id", l.JobID,
+					"attempt", l.Attempt,
+					"max_attempts", u.retryConfig.MaxAttempts,
+					"reason", reason,
+					"assigned_worker", l.AssignedWorker,
+				)
 			}
-			return nil
+			continue
+		}
+
+		topic := kafka.CapabilityTopic(l.JobType)
+		dispatched, err := u.DispatchJob(ctx, DispatchJobInput{
+			JobID:             l.JobID,
+			JobType:           l.JobType,
+			Payload:           l.Payload,
+			ExpectedStatus:    "ASSIGNED",
+			ExpectedAttempt:   l.Attempt,
+			NextAttempt:       l.Attempt + 1,
+			LeaseExpiryBefore: &expiredBefore,
 		})
 		if err != nil {
 			u.logger.Error("Failed to recover expired job lease", "job_id", l.JobID, "error", err)
-		} else {
+			continue
+		}
+		if dispatched {
 			u.logger.Info("Successfully recovered expired job lease; re-dispatched via outbox",
 				"job_id", l.JobID,
 				"previous_attempt", l.Attempt,
-				"next_attempt", nextAttempt,
+				"next_attempt", l.Attempt + 1,
 				"topic", topic,
 			)
 		}
