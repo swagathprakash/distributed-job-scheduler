@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/db"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/kafka"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
@@ -18,6 +19,17 @@ import (
 
 // ErrInvalidMessage indicates an unprocessable poison-pill or invalid message that should not be retried.
 var ErrInvalidMessage = errors.New("invalid message")
+
+func isPermanentDBError(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "22P02", "23502", "23503", "23514":
+			return true
+		}
+	}
+	return false
+}
 
 // RegisterWorkerInput holds the domain input parameters for registering a worker.
 type RegisterWorkerInput struct {
@@ -239,6 +251,9 @@ func (u *schedulerUseCase) ProcessJobSubmission(ctx context.Context, msg kafka.J
 	created, err := u.jobRepo.CreateJob(ctx, nil, job)
 	if err != nil {
 		u.logger.Error("Failed to persist job submission in DB", "job_id", msg.JobID, "error", err)
+		if isPermanentDBError(err) {
+			return fmt.Errorf("%w: %v", ErrInvalidMessage, err)
+		}
 		return fmt.Errorf("failed to persist job: %w", err)
 	}
 
@@ -246,6 +261,9 @@ func (u *schedulerUseCase) ProcessJobSubmission(ctx context.Context, msg kafka.J
 		// Job ID already exists in DB. Inspect existing job state to prevent duplicate dispatch.
 		existing, err := u.jobRepo.GetJobByID(ctx, msg.JobID)
 		if err != nil {
+			if isPermanentDBError(err) {
+				return fmt.Errorf("%w: %v", ErrInvalidMessage, err)
+			}
 			return fmt.Errorf("failed to query existing job %s: %w", msg.JobID, err)
 		}
 		if existing == nil {
@@ -401,6 +419,9 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 	existingJob, err := u.jobRepo.GetJobByID(ctx, msg.JobID)
 	if err != nil {
 		u.logger.Error("Failed to query job for result correlation", "job_id", msg.JobID, "error", err)
+		if isPermanentDBError(err) {
+			return fmt.Errorf("%w: %v", ErrInvalidMessage, err)
+		}
 		return fmt.Errorf("failed to correlate job: %w", err)
 	}
 	if existingJob == nil {
@@ -536,7 +557,7 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 		u.logger.Error("Atomic retry dispatch transaction failed",
 			"job_id", msg.JobID,
 			"attempt", msg.Attempt,
-			"next_attempt", msg.Attempt + 1,
+			"next_attempt", msg.Attempt+1,
 			"error", err,
 		)
 		return fmt.Errorf("failed to atomically retry job %s: %w", msg.JobID, err)
@@ -552,7 +573,7 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 	u.logger.Info("Successfully re-dispatched failed job for retry",
 		"job_id", msg.JobID,
 		"job_type", msg.JobType,
-		"attempt", msg.Attempt + 1,
+		"attempt", msg.Attempt+1,
 		"max_attempts", u.retryConfig.MaxAttempts,
 		"last_worker_id", workerID,
 	)
@@ -730,7 +751,7 @@ func (u *schedulerUseCase) RecoverExpiredLeases(ctx context.Context) error {
 			u.logger.Info("Successfully recovered expired job lease; re-dispatched via outbox",
 				"job_id", l.JobID,
 				"previous_attempt", l.Attempt,
-				"next_attempt", l.Attempt + 1,
+				"next_attempt", l.Attempt+1,
 				"topic", topic,
 			)
 		}

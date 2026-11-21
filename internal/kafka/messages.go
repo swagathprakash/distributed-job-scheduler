@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // JobSubmissionMessage represents a job submission from client to scheduler.
@@ -20,6 +22,9 @@ type JobSubmissionMessage struct {
 func (m *JobSubmissionMessage) Validate() error {
 	if strings.TrimSpace(m.JobID) == "" {
 		return errors.New("job_id is required")
+	}
+	if _, err := uuid.Parse(strings.TrimSpace(m.JobID)); err != nil {
+		return fmt.Errorf("job_id must be a valid UUID: %w", err)
 	}
 	if strings.TrimSpace(m.JobType) == "" {
 		return errors.New("job_type is required")
@@ -70,6 +75,9 @@ type JobResultMessage struct {
 func (m *JobResultMessage) Validate() error {
 	if strings.TrimSpace(m.JobID) == "" {
 		return errors.New("job_id is required")
+	}
+	if _, err := uuid.Parse(strings.TrimSpace(m.JobID)); err != nil {
+		return fmt.Errorf("job_id must be a valid UUID: %w", err)
 	}
 	if strings.TrimSpace(m.JobType) == "" {
 		return errors.New("job_type is required")
