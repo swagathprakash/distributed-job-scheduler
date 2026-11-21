@@ -69,18 +69,17 @@ func EnsureTopics(ctx context.Context, brokers string, topicNames []string, cfg 
 	}
 
 	// Poll until every requested topic appears in broker metadata.
-	// Kafka may take a brief moment to make a freshly-created topic
-	// available for producers, so we retry to avoid "Unknown Topic Or
-	// Partition" errors on the very first publish.
-	const maxRetries = 5
+	const maxRetries = 10
 	const retryDelay = 300 * time.Millisecond
 	for _, topicName := range topicNames {
 		if strings.TrimSpace(topicName) == "" {
 			continue
 		}
+		visible := false
 		for i := 0; i < maxRetries; i++ {
 			partitions, pErr := conn.ReadPartitions(topicName)
 			if pErr == nil && len(partitions) > 0 {
+				visible = true
 				break
 			}
 			select {
@@ -88,6 +87,9 @@ func EnsureTopics(ctx context.Context, brokers string, topicNames []string, cfg 
 				return ctx.Err()
 			case <-time.After(retryDelay):
 			}
+		}
+		if !visible {
+			return fmt.Errorf("topic %q not visible in kafka metadata after retries", topicName)
 		}
 	}
 
@@ -180,24 +182,7 @@ func (p *producer) Publish(ctx context.Context, topic, key string, payload any) 
 	if err != nil {
 		return fmt.Errorf("failed to marshal kafka message: %w", err)
 	}
-
-	msg := kafka.Message{
-		Topic: topic,
-		Key:   []byte(key),
-		Value: data,
-		Time:  time.Now().UTC(),
-	}
-
-	return p.cb.Execute(ctx, func(opCtx context.Context) error {
-		return resilience.Retry(opCtx, resilience.RetryConfig{
-			MaxAttempts:     2,
-			InitialInterval: 100 * time.Millisecond,
-			MaxInterval:     500 * time.Millisecond,
-			Multiplier:      2.0,
-		}, func(rCtx context.Context) error {
-			return p.writer.WriteMessages(rCtx, msg)
-		})
-	})
+	return p.PublishRaw(ctx, topic, key, data)
 }
 
 // PublishRaw sends raw payload bytes directly with circuit breaker and retry protection.

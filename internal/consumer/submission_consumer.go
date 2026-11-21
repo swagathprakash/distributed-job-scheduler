@@ -26,6 +26,8 @@ type DeadLetterMessage struct {
 	FailedAt          time.Time `json:"failed_at"`
 }
 
+const maxProcessingAttempts = 5
+
 // SubmissionConsumerConfig holds configuration for the job submission consumer.
 type SubmissionConsumerConfig struct {
 	Brokers          string
@@ -78,7 +80,7 @@ func NewSubmissionConsumer(cfg SubmissionConsumerConfig) *SubmissionConsumer {
 }
 
 // routeToDLQ publishes an invalid or unprocessable message to the DLQ topic.
-func (sc *SubmissionConsumer) routeToDLQ(ctx context.Context, msg kafkaGo.Message, reason string) {
+func (sc *SubmissionConsumer) routeToDLQ(ctx context.Context, msg kafkaGo.Message, reason string) error {
 	if sc.producer == nil || sc.dlqTopic == "" {
 		sc.logger.Warn("DLQ producer not configured; invalid message preserved in logs only",
 			"topic", msg.Topic,
@@ -86,7 +88,7 @@ func (sc *SubmissionConsumer) routeToDLQ(ctx context.Context, msg kafkaGo.Messag
 			"offset", msg.Offset,
 			"reason", reason,
 		)
-		return
+		return fmt.Errorf("dlq not configured for topic %s", msg.Topic)
 	}
 
 	dlqMsg := DeadLetterMessage{
@@ -102,20 +104,23 @@ func (sc *SubmissionConsumer) routeToDLQ(ctx context.Context, msg kafkaGo.Messag
 	dlqBytes, err := json.Marshal(dlqMsg)
 	if err != nil {
 		sc.logger.Error("Failed to marshal DLQ message", "error", err)
-		return
+		return err
 	}
 
 	err = resilience.Retry(ctx, resilience.RetryConfig{
-		MaxAttempts:     3,
-		InitialInterval: 100 * time.Millisecond,
+		MaxAttempts:     5,
+		InitialInterval: 200 * time.Millisecond,
+		MaxInterval:     2 * time.Second,
+		Multiplier:      2.0,
 	}, func(rCtx context.Context) error {
 		return sc.producer.PublishRaw(rCtx, sc.dlqTopic, string(msg.Key), dlqBytes)
 	})
 	if err != nil {
 		sc.logger.Error("Failed to route invalid message to DLQ topic", "dlq_topic", sc.dlqTopic, "error", err)
-	} else {
-		sc.logger.Info("Routed invalid message to DLQ topic", "dlq_topic", sc.dlqTopic, "key", string(msg.Key), "offset", msg.Offset)
+		return err
 	}
+	sc.logger.Info("Routed invalid message to DLQ topic", "dlq_topic", sc.dlqTopic, "key", string(msg.Key), "offset", msg.Offset)
+	return nil
 }
 
 // Start begins the consumption loop in a blocking manner until the context is canceled.
@@ -160,98 +165,82 @@ func (sc *SubmissionConsumer) Start(ctx context.Context) error {
 
 		var submission kafka.JobSubmissionMessage
 		if err := json.Unmarshal(msg.Value, &submission); err != nil {
-			sc.logger.Error("Malformed job submission message received; routing to DLQ and committing offset",
+			sc.logger.Error("Malformed job submission message received; routing to DLQ",
 				"error", err,
 				"payload", string(msg.Value),
 				"offset", msg.Offset,
 			)
-			sc.routeToDLQ(ctx, msg, fmt.Sprintf("malformed json: %v", err))
-
-			// Commit malformed message so consumer isn't poisoned
-			_ = resilience.Retry(ctx, resilience.RetryConfig{
-				MaxAttempts:     3,
-				InitialInterval: 100 * time.Millisecond,
-			}, func(rCtx context.Context) error {
-				return sc.consumer.CommitMessages(rCtx, msg)
-			})
+			if dlqErr := sc.routeToDLQ(ctx, msg, fmt.Sprintf("malformed json: %v", err)); dlqErr != nil {
+				if sleepErr := backoff.Sleep(ctx, backoff.NextBackoff()); sleepErr != nil {
+					return nil
+				}
+				continue
+			}
+			if commitErr := sc.consumer.CommitMessages(ctx, msg); commitErr != nil {
+				sc.logger.Error("Failed to commit offset for DLQ-routed malformed message", "offset", msg.Offset, "error", commitErr)
+				continue
+			}
+			backoff.Reset()
 			continue
 		}
 
-		// Process submission through scheduler usecase
-		err = sc.useCase.ProcessJobSubmission(ctx, submission)
-		if err != nil {
-			if errors.Is(err, usecase.ErrInvalidMessage) {
-				sc.logger.Error("Invalid job submission message; routing to DLQ and committing offset",
-					"job_id", submission.JobID,
-					"error", err,
-					"offset", msg.Offset,
-				)
-				sc.routeToDLQ(ctx, msg, err.Error())
-
-				_ = resilience.Retry(ctx, resilience.RetryConfig{
-					MaxAttempts:     3,
-					InitialInterval: 100 * time.Millisecond,
-				}, func(rCtx context.Context) error {
-					return sc.consumer.CommitMessages(rCtx, msg)
-				})
-				continue
+		if err := sc.processWithRetry(ctx, msg, submission); err != nil {
+			if sleepErr := backoff.Sleep(ctx, backoff.NextBackoff()); sleepErr != nil {
+				return nil
 			}
-
-			// Temporary DB/processing error: do NOT commit offset!
-			// Retry with reasonable backoff until successful or context canceled.
-			sc.logger.Error("Temporary processing error for job submission; retrying without committing offset",
-				"job_id", submission.JobID,
-				"error", err,
-				"offset", msg.Offset,
-			)
-
-			retryBackoff := resilience.NewExponentialBackoff(resilience.RetryConfig{
-				InitialInterval:     500 * time.Millisecond,
-				MaxInterval:         10 * time.Second,
-				Multiplier:          1.5,
-				RandomizationFactor: 0.1,
-			})
-
-			for {
-				delay := retryBackoff.NextBackoff()
-				if sleepErr := retryBackoff.Sleep(ctx, delay); sleepErr != nil {
-					return nil // context canceled, exit cleanly without committing offset
-				}
-
-				err = sc.useCase.ProcessJobSubmission(ctx, submission)
-				if err == nil {
-					sc.logger.Info("Successfully recovered and processed job submission on retry", "job_id", submission.JobID)
-					break
-				}
-
-				if errors.Is(err, usecase.ErrInvalidMessage) {
-					sc.logger.Error("Job submission failed permanently on retry; routing to DLQ",
-						"job_id", submission.JobID,
-						"error", err,
-					)
-					sc.routeToDLQ(ctx, msg, err.Error())
-					break
-				}
-
-				sc.logger.Error("Retry failed for job submission; continuing backoff without committing offset",
-					"job_id", submission.JobID,
-					"error", err,
-					"next_retry_backoff", delay.String(),
-				)
-			}
+			continue
 		}
 
-		// Commit Kafka offset ONLY after successful processing (or terminal DLQ routing)
-		commitErr := resilience.Retry(ctx, resilience.RetryConfig{
-			MaxAttempts:     3,
-			InitialInterval: 100 * time.Millisecond,
-		}, func(rCtx context.Context) error {
-			return sc.consumer.CommitMessages(rCtx, msg)
-		})
-		if commitErr != nil {
-			sc.logger.Warn("Failed to commit message offset", "job_id", submission.JobID, "error", commitErr)
+		if commitErr := sc.consumer.CommitMessages(ctx, msg); commitErr != nil {
+			sc.logger.Warn("Failed to commit message offset; retrying message", "job_id", submission.JobID, "error", commitErr)
+			if sleepErr := backoff.Sleep(ctx, backoff.NextBackoff()); sleepErr != nil {
+				return nil
+			}
+			continue
+		}
+		backoff.Reset()
+	}
+}
+
+func (sc *SubmissionConsumer) processWithRetry(ctx context.Context, msg kafkaGo.Message, submission kafka.JobSubmissionMessage) error {
+	retryBackoff := resilience.NewExponentialBackoff(resilience.RetryConfig{
+		InitialInterval:     500 * time.Millisecond,
+		MaxInterval:         10 * time.Second,
+		Multiplier:          1.5,
+		RandomizationFactor: 0.1,
+	})
+
+	for attempt := 1; attempt <= maxProcessingAttempts; attempt++ {
+		err := sc.useCase.ProcessJobSubmission(ctx, submission)
+		if err == nil {
+			return nil
+		}
+
+		if errors.Is(err, usecase.ErrInvalidMessage) {
+			return sc.routeToDLQ(ctx, msg, err.Error())
+		}
+
+		sc.logger.Error("Temporary processing error for job submission",
+			"job_id", submission.JobID,
+			"attempt", attempt,
+			"max_attempts", maxProcessingAttempts,
+			"error", err,
+			"offset", msg.Offset,
+		)
+
+		if attempt == maxProcessingAttempts {
+			reason := fmt.Sprintf("processing failed after %d attempts: %v", maxProcessingAttempts, err)
+			if dlqErr := sc.routeToDLQ(ctx, msg, reason); dlqErr != nil {
+				return dlqErr
+			}
+			return nil
+		}
+
+		if sleepErr := retryBackoff.Sleep(ctx, retryBackoff.NextBackoff()); sleepErr != nil {
+			return sleepErr
 		}
 	}
+	return nil
 }
 
 // Close closes the underlying Kafka consumer.
