@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/swagathprakash/distributed-job-scheduler/internal/handlers"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
@@ -57,8 +58,21 @@ func (s *grpcServer) Start() error {
 	return nil
 }
 
-// Stop gracefully stops the gRPC server.
+// Stop gracefully stops the gRPC server, forcing stop after timeout.
 func (s *grpcServer) Stop() {
 	s.logger.Info("Stopping gRPC server gracefully...")
-	s.server.GracefulStop()
+	done := make(chan struct{})
+	go func() {
+		s.server.GracefulStop()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		s.logger.Info("gRPC server stopped gracefully")
+	case <-time.After(5 * time.Second):
+		s.logger.Warn("gRPC graceful stop timed out; forcing stop")
+		s.server.Stop()
+		<-done
+	}
 }

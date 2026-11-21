@@ -189,7 +189,23 @@ func (p *Publisher) publishEvent(ctx context.Context, event models.OutboxEvent) 
 
 		markCtx, markCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer markCancel()
-		_ = p.outboxRepo.MarkFailed(markCtx, event.ID, err.Error(), nextRetryAt)
+		markErr := resilience.Retry(markCtx, resilience.RetryConfig{
+			MaxAttempts:     3,
+			InitialInterval: 50 * time.Millisecond,
+			MaxInterval:     500 * time.Millisecond,
+		}, func(rCtx context.Context) error {
+			return p.outboxRepo.MarkFailed(rCtx, event.ID, err.Error(), nextRetryAt)
+		})
+		if markErr != nil {
+			p.logger.Error("Outbox publisher failed to mark event FAILED after publish error; halting batch to avoid tight redelivery loop",
+				"outbox_id", event.ID,
+				"aggregate_id", event.AggregateID,
+				"topic", event.Topic,
+				"publish_error", err,
+				"mark_error", markErr,
+			)
+			return false
+		}
 		return true
 	}
 
@@ -203,11 +219,13 @@ func (p *Publisher) publishEvent(ctx context.Context, event models.OutboxEvent) 
 		return p.outboxRepo.MarkPublished(rCtx, event.ID)
 	})
 	if markErr != nil {
-		p.logger.Error("Outbox publisher published to Kafka but failed to mark row PUBLISHED",
+		p.logger.Error("Outbox publisher published to Kafka but failed to mark row PUBLISHED; halting batch to avoid duplicate publish",
 			"outbox_id", event.ID,
+			"aggregate_id", event.AggregateID,
+			"topic", event.Topic,
 			"error", markErr,
 		)
-		return true
+		return false
 	}
 
 	p.logger.Info("Outbox publisher successfully published event",
