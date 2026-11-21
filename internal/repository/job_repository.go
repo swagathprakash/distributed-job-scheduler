@@ -20,6 +20,7 @@ type JobRepository interface {
 	ClaimJob(ctx context.Context, tx *sql.Tx, jobID string, workerID string, leaseDuration time.Duration) (claimed bool, attempt int, leaseExpiry time.Time, err error)
 	RenewLease(ctx context.Context, tx *sql.Tx, jobID string, workerID string, leaseDuration time.Duration) (renewed bool, leaseExpiry time.Time, err error)
 	FetchExpiredLeases(ctx context.Context, expiredBefore time.Time, limit int) ([]models.JobLease, error)
+	FetchPendingJobs(ctx context.Context, limit int) ([]models.Job, error)
 }
 
 // jobRepository implements JobRepository.
@@ -227,4 +228,42 @@ func (r *jobRepository) FetchExpiredLeases(ctx context.Context, expiredBefore ti
 		out = append(out, jl)
 	}
 	return out, rows.Err()
+}
+
+// FetchPendingJobs returns jobs in PENDING status that need dispatch/reconciliation.
+func (r *jobRepository) FetchPendingJobs(ctx context.Context, limit int) ([]models.Job, error) {
+	query := `
+		SELECT job_id, job_type, payload, status, worker_id, attempt, assigned_worker, attempt_started_at, lease_expiry, created_at, updated_at
+		FROM jobs
+		WHERE status = 'PENDING'
+		ORDER BY created_at ASC
+		LIMIT $1
+	`
+	rows, err := r.db.QueryContext(ctx, query, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch pending jobs: %w", err)
+	}
+	defer rows.Close()
+
+	var jobs []models.Job
+	for rows.Next() {
+		var j models.Job
+		if err := rows.Scan(
+			&j.JobID,
+			&j.JobType,
+			&j.Payload,
+			&j.Status,
+			&j.WorkerID,
+			&j.Attempt,
+			&j.AssignedWorker,
+			&j.AttemptStartedAt,
+			&j.LeaseExpiry,
+			&j.CreatedAt,
+			&j.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("failed to scan pending job row: %w", err)
+		}
+		jobs = append(jobs, j)
+	}
+	return jobs, rows.Err()
 }

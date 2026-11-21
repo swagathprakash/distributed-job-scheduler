@@ -66,6 +66,10 @@ func (m *mockSchedulerUseCase) RecoverExpiredLeases(ctx context.Context) error {
 	return nil
 }
 
+func (m *mockSchedulerUseCase) DispatchPendingJobs(ctx context.Context) error {
+	return nil
+}
+
 type mockHeartbeatStream struct {
 	grpc.ServerStream
 	ctx         context.Context

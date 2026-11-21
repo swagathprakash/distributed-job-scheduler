@@ -226,6 +226,14 @@ func main() {
 	})
 	go leaseRecovery.Start(ctx)
 
+	// 11. Initialize Pending Job Dispatch Reconciliation Background Service
+	pendingDispatch := recovery.NewPendingDispatch(recovery.PendingDispatchConfig{
+		SchedulerUseCase: schedulerUseCase,
+		CheckInterval:    5 * time.Second,
+		Logger:           log,
+	})
+	go pendingDispatch.Start(ctx)
+
 	<-ctx.Done()
 	log.Info("Shutdown signal received, shutting down scheduler gracefully...")
 

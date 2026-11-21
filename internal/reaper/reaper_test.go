@@ -63,6 +63,10 @@ func (m *mockReaperUseCase) RecoverExpiredLeases(ctx context.Context) error {
 	return nil
 }
 
+func (m *mockReaperUseCase) DispatchPendingJobs(ctx context.Context) error {
+	return nil
+}
+
 func TestReaper_PeriodicCycle(t *testing.T) {
 	mockUC := &mockReaperUseCase{}
 	log := logger.New(logger.Config{Level: "error", Format: "text"})

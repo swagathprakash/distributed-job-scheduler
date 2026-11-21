@@ -74,6 +74,7 @@ type SchedulerUseCase interface {
 	ClaimJob(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (claimed bool, attempt int, leaseExpiry time.Time, err error)
 	RenewJobLease(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (renewed bool, leaseExpiry time.Time, err error)
 	RecoverExpiredLeases(ctx context.Context) error
+	DispatchPendingJobs(ctx context.Context) error
 }
 
 // RetryConfig holds parameters for scheduler job retry behavior.
@@ -697,6 +698,44 @@ func (u *schedulerUseCase) RenewJobLease(ctx context.Context, jobID, workerID st
 	}
 
 	return renewed, leaseExpiry, nil
+}
+
+// DispatchPendingJobs reconciles jobs stuck in PENDING by dispatching them through the normal
+// conditional DispatchJob path. DispatchJob's PENDING/attempt guard makes this idempotent.
+func (u *schedulerUseCase) DispatchPendingJobs(ctx context.Context) error {
+	jobs, err := u.jobRepo.FetchPendingJobs(ctx, 50)
+	if err != nil {
+		return fmt.Errorf("failed to fetch pending jobs: %w", err)
+	}
+
+	for _, job := range jobs {
+		dispatched, err := u.DispatchJob(ctx, DispatchJobInput{
+			JobID:           job.JobID,
+			JobType:         job.JobType,
+			Payload:         job.Payload,
+			ExpectedStatus:  "PENDING",
+			ExpectedAttempt: job.Attempt,
+			NextAttempt:     job.Attempt + 1,
+		})
+		if err != nil {
+			u.logger.Error("Failed to dispatch pending job during reconciliation",
+				"job_id", job.JobID,
+				"job_type", job.JobType,
+				"attempt", job.Attempt,
+				"error", err,
+			)
+			continue
+		}
+		if dispatched {
+			u.logger.Info("Reconciled pending job via dispatch",
+				"job_id", job.JobID,
+				"job_type", job.JobType,
+				"attempt", job.Attempt+1,
+			)
+		}
+	}
+
+	return nil
 }
 
 // RecoverExpiredLeases finds jobs with expired leases and retries or fails them.

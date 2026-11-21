@@ -98,6 +98,10 @@ func (m *mockSchedulerUseCase) RecoverExpiredLeases(ctx context.Context) error {
 	return nil
 }
 
+func (m *mockSchedulerUseCase) DispatchPendingJobs(ctx context.Context) error {
+	return nil
+}
+
 func TestSubmissionConsumer_RecoversAfterTransientFetchErrors(t *testing.T) {
 	mockC := &mockKafkaConsumer{
 		fetchReturns: []fetchResult{
