@@ -339,9 +339,9 @@ func (u *schedulerUseCase) logCapabilityAvailability(jobID, jobType, topic strin
 	)
 }
 
-// DispatchJob atomically transitions a job to ASSIGNED for the given attempt and
-// inserts an outbox assignment event in the same transaction. A dispatch lease is set so
-// lease-expiry recovery can handle worker disappearance; workers can claim/renew via RPC.
+// DispatchJob atomically transitions a job to DISPATCHED for the given attempt and
+// inserts an outbox assignment event in the same transaction. DISPATCHED means the assignment was
+// published/queued for workers to claim; a dispatch claim lease allows recovery if no worker claims it.
 func (u *schedulerUseCase) DispatchJob(ctx context.Context, input DispatchJobInput) (bool, error) {
 	topic := kafka.CapabilityTopic(input.JobType)
 	u.logCapabilityAvailability(input.JobID, input.JobType, topic)
@@ -362,15 +362,13 @@ func (u *schedulerUseCase) DispatchJob(ctx context.Context, input DispatchJobInp
 		return false, fmt.Errorf("failed to marshal assignment for outbox: %w", err)
 	}
 
-	leaseDuration := 30 * time.Second
-	leaseExpiry := time.Now().UTC().Add(leaseDuration)
-	workerID := "scheduler-dispatch"
+	dispatchLeaseExpiry := time.Now().UTC().Add(30 * time.Second)
 
 	var dispatched bool
 	err = u.db.ExecTx(ctx, func(tx *sql.Tx) error {
-		updated, err := u.jobRepo.UpdateJobStatus(ctx, tx, input.JobID, input.ExpectedStatus, input.ExpectedAttempt, "ASSIGNED", input.NextAttempt, &workerID, &leaseExpiry, input.LeaseExpiryBefore)
+		updated, err := u.jobRepo.UpdateJobStatus(ctx, tx, input.JobID, input.ExpectedStatus, input.ExpectedAttempt, "DISPATCHED", input.NextAttempt, nil, &dispatchLeaseExpiry, input.LeaseExpiryBefore)
 		if err != nil {
-			return fmt.Errorf("failed to update job status to ASSIGNED: %w", err)
+			return fmt.Errorf("failed to update job status to DISPATCHED: %w", err)
 		}
 		if !updated {
 			return nil
@@ -393,14 +391,9 @@ func (u *schedulerUseCase) DispatchJob(ctx context.Context, input DispatchJobInp
 // 1. Validates the result message contract.
 // 2. Correlates the result with the stored job in PostgreSQL.
 // 3. Handles successful execution or failed-job transition with retry logic:
-//   - If SUCCEEDED: updates DB status to SUCCEEDED with worker_id and attempt.
-//   - If FAILED and retry is enabled and attempt < MaxAttempts:
-//   - Logs retry decision.
-//   - Returns job to PENDING in PostgreSQL.
-//   - Re-dispatches job via DispatchJob (which increments attempt to attempt+1 and updates DB to ASSIGNED).
-//   - If FAILED and retry is disabled or attempt >= MaxAttempts:
-//   - Logs terminal failure decision.
-//   - Marks job as permanently FAILED in PostgreSQL.
+//   - If SUCCEEDED: updates PROCESSING job to SUCCEEDED.
+//   - If FAILED and retry is enabled and attempt < MaxAttempts: atomically moves PROCESSING -> DISPATCHED(next attempt) and inserts outbox event.
+//   - If FAILED and retry is disabled or attempt >= MaxAttempts: marks PROCESSING job as terminal FAILED.
 func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobResultMessage) error {
 	if err := msg.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidMessage, err)
@@ -450,7 +443,7 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 		return nil
 	}
 
-	// Only process results for the current attempt of an ASSIGNED job.
+	// Only process results for the current attempt of a PROCESSING job.
 	// Reject older, newer, or mismatched-attempt results to prevent state corruption.
 	if msg.Attempt != existingJob.Attempt {
 		u.logger.Warn("Ignoring result for non-current attempt",
@@ -462,8 +455,8 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 		return nil
 	}
 
-	if existingJob.Status != "ASSIGNED" {
-		u.logger.Warn("Ignoring result for job not in ASSIGNED state",
+	if existingJob.Status != "PROCESSING" {
+		u.logger.Warn("Ignoring result for job not in PROCESSING state",
 			"job_id", msg.JobID,
 			"job_status", existingJob.Status,
 			"result_status", msg.Status,
@@ -472,11 +465,20 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 		return nil
 	}
 
+	if existingJob.AssignedWorker == nil || *existingJob.AssignedWorker != msg.WorkerID {
+		u.logger.Warn("Ignoring result from worker that does not own the job lease",
+			"job_id", msg.JobID,
+			"assigned_worker", existingJob.AssignedWorker,
+			"result_worker_id", msg.WorkerID,
+		)
+		return nil
+	}
+
 	workerID := msg.WorkerID
 
 	// Handle successful execution
 	if msg.Status == "SUCCEEDED" {
-		updated, err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, "ASSIGNED", msg.Attempt, "SUCCEEDED", msg.Attempt, &workerID, nil, nil)
+		updated, err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, "PROCESSING", msg.Attempt, "SUCCEEDED", msg.Attempt, &workerID, nil, nil)
 		if err != nil {
 			u.logger.Error("Failed to update job status to SUCCEEDED in DB",
 				"job_id", msg.JobID,
@@ -508,7 +510,7 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 
 	if !canRetry {
 		// Retries disabled or max attempts reached -> terminal failure
-		updated, err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, "ASSIGNED", msg.Attempt, "FAILED", msg.Attempt, &workerID, nil, nil)
+		updated, err := u.jobRepo.UpdateJobStatus(ctx, nil, msg.JobID, "PROCESSING", msg.Attempt, "FAILED", msg.Attempt, &workerID, nil, nil)
 		if err != nil {
 			u.logger.Error("Failed to update job status to FAILED in DB",
 				"job_id", msg.JobID,
@@ -543,14 +545,14 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 		return nil
 	}
 
-	// Retry is eligible: atomically move ASSIGNED(current attempt) -> ASSIGNED(next attempt)
+	// Retry is eligible: atomically move PROCESSING(current attempt) -> DISPATCHED(next attempt)
 	// and insert the outbox event in the same transaction.
 
 	retried, err := u.DispatchJob(ctx, DispatchJobInput{
 		JobID:           msg.JobID,
 		JobType:         msg.JobType,
 		Payload:         existingJob.Payload,
-		ExpectedStatus:  "ASSIGNED",
+		ExpectedStatus:  "PROCESSING",
 		ExpectedAttempt: msg.Attempt,
 		NextAttempt:     msg.Attempt + 1,
 	})
@@ -597,7 +599,7 @@ func (u *schedulerUseCase) RecordHeartbeat(ctx context.Context, input HeartbeatI
 }
 
 // MarkWorkerDead removes a worker from the in-memory registry and marks it as DEAD in PostgreSQL.
-// It does not requeue jobs; active ASSIGNED jobs recover via lease expiry.
+// It does not requeue jobs; PROCESSING jobs recover via lease expiry.
 func (u *schedulerUseCase) MarkWorkerDead(ctx context.Context, workerID string) error {
 	u.registry.RemoveWorker(workerID)
 
@@ -606,7 +608,7 @@ func (u *schedulerUseCase) MarkWorkerDead(ctx context.Context, workerID string) 
 		return fmt.Errorf("failed to mark worker as DEAD: %w", err)
 	}
 
-	u.logger.Warn("Worker marked dead upon disconnect; active jobs will recover via lease expiry", "worker_id", workerID)
+	u.logger.Warn("Worker marked dead upon disconnect; processing jobs will recover via lease expiry", "worker_id", workerID)
 	return nil
 }
 
@@ -751,9 +753,9 @@ func (u *schedulerUseCase) RecoverExpiredLeases(ctx context.Context) error {
 		expiredBefore := now
 		canRetry := u.retryConfig.Enabled && l.Attempt < u.retryConfig.MaxAttempts
 		if !canRetry {
-			updated, err := u.jobRepo.UpdateJobStatus(ctx, nil, l.JobID, "ASSIGNED", l.Attempt, "FAILED", l.Attempt, nil, nil, &expiredBefore)
+			updated, err := u.jobRepo.UpdateJobStatus(ctx, nil, l.JobID, l.Status, l.Attempt, "FAILED", l.Attempt, nil, nil, &expiredBefore)
 			if err != nil {
-				u.logger.Error("Failed to mark expired job as FAILED", "job_id", l.JobID, "error", err)
+				u.logger.Error("Failed to mark expired leased job as FAILED", "job_id", l.JobID, "status", l.Status, "error", err)
 				continue
 			}
 			if updated {
@@ -763,6 +765,7 @@ func (u *schedulerUseCase) RecoverExpiredLeases(ctx context.Context) error {
 				}
 				u.logger.Warn("Job lease expired; marked job as FAILED",
 					"job_id", l.JobID,
+					"status", l.Status,
 					"attempt", l.Attempt,
 					"max_attempts", u.retryConfig.MaxAttempts,
 					"reason", reason,
@@ -777,18 +780,19 @@ func (u *schedulerUseCase) RecoverExpiredLeases(ctx context.Context) error {
 			JobID:             l.JobID,
 			JobType:           l.JobType,
 			Payload:           l.Payload,
-			ExpectedStatus:    "ASSIGNED",
+			ExpectedStatus:    l.Status,
 			ExpectedAttempt:   l.Attempt,
 			NextAttempt:       l.Attempt + 1,
 			LeaseExpiryBefore: &expiredBefore,
 		})
 		if err != nil {
-			u.logger.Error("Failed to recover expired job lease", "job_id", l.JobID, "error", err)
+			u.logger.Error("Failed to recover expired job lease", "job_id", l.JobID, "status", l.Status, "error", err)
 			continue
 		}
 		if dispatched {
 			u.logger.Info("Successfully recovered expired job lease; re-dispatched via outbox",
 				"job_id", l.JobID,
+				"previous_status", l.Status,
 				"previous_attempt", l.Attempt,
 				"next_attempt", l.Attempt+1,
 				"topic", topic,

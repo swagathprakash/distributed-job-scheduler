@@ -172,7 +172,7 @@ func (h *schedulerHandler) ClaimJob(ctx context.Context, req *pb.ClaimJobRequest
 	if !claimed {
 		return &pb.ClaimJobResponse{
 			Success: false,
-			Message: "Job already claimed by another worker or not in assignable status",
+			Message: "Job not claimable (not in DISPATCHED state, lease expired, or already claimed)",
 		}, nil
 	}
 

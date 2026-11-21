@@ -108,9 +108,11 @@ func (r *jobRepository) GetJobByID(ctx context.Context, jobID string) (*models.J
 }
 
 // UpdateJobStatus updates job status/attempt/worker and lease fields only if the
-// expected status and attempt match. If leaseExpiry is non-nil, lease fields are set for
-// an active assignment; if nil, lease fields are cleared. If leaseExpiryBefore is provided,
-// it also requires the lease to be expired at that timestamp, preventing recovery races.
+// expected status and attempt match. If leaseExpiry is non-nil, lease_expiry is set; when
+// workerID is provided, worker/assigned_worker/attempt_started_at are also set (worker lease).
+// When workerID is nil, worker/lease-owner fields are cleared (dispatch lease). If leaseExpiry is
+// nil, lease fields are cleared. If leaseExpiryBefore is provided, it also requires the lease to be
+// expired at that timestamp, preventing recovery races.
 // Returns true if the status was updated, false if the current state did not match or job not found.
 func (r *jobRepository) UpdateJobStatus(ctx context.Context, tx *sql.Tx, jobID string, expectedStatus string, expectedAttempt int, newStatus string, newAttempt int, workerID *string, leaseExpiry *time.Time, leaseExpiryBefore *time.Time) (bool, error) {
 	now := time.Now().UTC()
@@ -118,12 +120,11 @@ func (r *jobRepository) UpdateJobStatus(ctx context.Context, tx *sql.Tx, jobID s
 	var attemptStartedAt any
 	var leaseExpiryValue any
 	if leaseExpiry != nil {
-		if workerID == nil || *workerID == "" {
-			return false, fmt.Errorf("workerID is required when setting lease expiry for job %s", jobID)
-		}
-		assignedWorker = *workerID
-		attemptStartedAt = now
 		leaseExpiryValue = leaseExpiry.UTC()
+		if workerID != nil && *workerID != "" {
+			assignedWorker = *workerID
+			attemptStartedAt = now
+		}
 	}
 
 	query := `
@@ -153,16 +154,16 @@ func (r *jobRepository) UpdateJobStatus(ctx context.Context, tx *sql.Tx, jobID s
 	return rows > 0, nil
 }
 
-// ClaimJob attempts to claim a job for a worker with a lease conditionally and safely.
-// If another worker has an active lease or the job is not in an assignable state, it returns (false, 0, zeroTime, nil).
+// ClaimJob attempts to claim a DISPATCHED job for a worker, setting it to PROCESSING with a worker lease.
+// If the job is not claimable or dispatch lease has expired, it returns (false, 0, zeroTime, nil).
 func (r *jobRepository) ClaimJob(ctx context.Context, tx *sql.Tx, jobID string, workerID string, leaseDuration time.Duration) (bool, int, time.Time, error) {
 	now := time.Now().UTC()
 	expiry := now.Add(leaseDuration)
 	query := `
 		UPDATE jobs
-		SET status = 'ASSIGNED', assigned_worker = $1, worker_id = $1,
+		SET status = 'PROCESSING', assigned_worker = $1, worker_id = $1,
 		    attempt_started_at = $2, lease_expiry = $3, updated_at = $2
-		WHERE job_id = $4 AND status IN ('PENDING', 'ASSIGNED') AND (lease_expiry IS NULL OR lease_expiry < $2)
+		WHERE job_id = $4 AND status = 'DISPATCHED' AND lease_expiry IS NOT NULL AND lease_expiry >= $2
 		RETURNING attempt, lease_expiry
 	`
 	exec := r.db.GetExecutor(tx)
@@ -186,7 +187,7 @@ func (r *jobRepository) RenewLease(ctx context.Context, tx *sql.Tx, jobID string
 	query := `
 		UPDATE jobs
 		SET lease_expiry = $1, updated_at = $2
-		WHERE job_id = $3 AND assigned_worker = $4 AND status = 'ASSIGNED' AND lease_expiry >= $2
+		WHERE job_id = $3 AND assigned_worker = $4 AND status = 'PROCESSING' AND lease_expiry >= $2
 		RETURNING lease_expiry
 	`
 	exec := r.db.GetExecutor(tx)
@@ -201,12 +202,13 @@ func (r *jobRepository) RenewLease(ctx context.Context, tx *sql.Tx, jobID string
 	return true, actualExpiry, nil
 }
 
-// FetchExpiredLeases returns jobs currently in ASSIGNED status whose lease has expired.
+// FetchExpiredLeases returns jobs with expired leases in DISPATCHED or PROCESSING status.
+// DISPATCHED expiry means no worker claimed in time; PROCESSING expiry means worker lease was lost.
 func (r *jobRepository) FetchExpiredLeases(ctx context.Context, expiredBefore time.Time, limit int) ([]models.JobLease, error) {
 	query := `
 		SELECT job_id, COALESCE(assigned_worker, ''), attempt, COALESCE(attempt_started_at, created_at), COALESCE(lease_expiry, created_at), job_type, status, payload
 		FROM jobs
-		WHERE lease_expiry IS NOT NULL AND lease_expiry < $1 AND status = 'ASSIGNED'
+		WHERE lease_expiry IS NOT NULL AND lease_expiry < $1 AND status IN ('DISPATCHED', 'PROCESSING')
 		ORDER BY lease_expiry ASC
 		LIMIT $2
 	`
