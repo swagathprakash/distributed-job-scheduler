@@ -91,8 +91,9 @@ type schedulerUseCase struct {
 	capabilityRepo repository.CapabilityRepository
 	outboxRepo     repository.OutboxRepository
 	registry       worker_registry.Registry
-	kafkaBrokers   string
-	producer       kafka.Producer
+	kafkaBrokers    string
+	jobStatusTopic  string
+	producer        kafka.Producer
 	logger         logger.Logger
 	retryConfig    RetryConfig
 }
@@ -105,8 +106,9 @@ type UseCaseConfig struct {
 	CapabilityRepo repository.CapabilityRepository
 	OutboxRepo     repository.OutboxRepository
 	Registry       worker_registry.Registry
-	KafkaBrokers   string
-	Producer       kafka.Producer
+	KafkaBrokers    string
+	JobStatusTopic  string
+	Producer        kafka.Producer
 	Logger         logger.Logger
 	Retry          RetryConfig
 }
@@ -130,8 +132,9 @@ func NewSchedulerUseCase(cfg UseCaseConfig) SchedulerUseCase {
 		capabilityRepo: cfg.CapabilityRepo,
 		outboxRepo:     cfg.OutboxRepo,
 		registry:       cfg.Registry,
-		kafkaBrokers:   cfg.KafkaBrokers,
-		producer:       producer,
+		kafkaBrokers:    cfg.KafkaBrokers,
+		jobStatusTopic:  cfg.JobStatusTopic,
+		producer:        producer,
 		logger:         cfg.Logger,
 		retryConfig:    retryConfig,
 	}
@@ -507,6 +510,19 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 			"worker_id", workerID,
 			"attempt", msg.Attempt,
 		)
+		if u.producer != nil && u.jobStatusTopic != "" {
+			statusMsg := kafka.JobStatusMessage{
+				JobID:     msg.JobID,
+				VideoID:   videoIDFromPayload(existingJob.Payload),
+				Status:    "SUCCEEDED",
+				WorkerID:  workerID,
+				Attempt:   msg.Attempt,
+				UpdatedAt: time.Now().UTC(),
+			}
+			if err := u.producer.Publish(ctx, u.jobStatusTopic, msg.JobID, statusMsg); err != nil {
+				u.logger.Warn("Failed to publish job status update", "job_id", msg.JobID, "error", err)
+			}
+		}
 		return nil
 	}
 
@@ -546,6 +562,19 @@ func (u *schedulerUseCase) ProcessJobResult(ctx context.Context, msg kafka.JobRe
 				"max_attempts", u.retryConfig.MaxAttempts,
 				"worker_id", workerID,
 			)
+		}
+		if u.producer != nil && u.jobStatusTopic != "" {
+			statusMsg := kafka.JobStatusMessage{
+				JobID:     msg.JobID,
+				VideoID:   videoIDFromPayload(existingJob.Payload),
+				Status:    "FAILED",
+				WorkerID:  workerID,
+				Attempt:   msg.Attempt,
+				UpdatedAt: time.Now().UTC(),
+			}
+			if err := u.producer.Publish(ctx, u.jobStatusTopic, msg.JobID, statusMsg); err != nil {
+				u.logger.Warn("Failed to publish job status update", "job_id", msg.JobID, "error", err)
+			}
 		}
 		return nil
 	}
@@ -666,6 +695,21 @@ func (u *schedulerUseCase) ClaimJob(ctx context.Context, jobID, workerID string,
 			"attempt", attempt,
 			"lease_expiry", leaseExpiry,
 		)
+		if u.producer != nil && u.jobStatusTopic != "" {
+			if job, err := u.jobRepo.GetJobByID(ctx, jobID); err == nil && job != nil {
+				statusMsg := kafka.JobStatusMessage{
+					JobID:     jobID,
+					VideoID:   videoIDFromPayload(job.Payload),
+					Status:    "PROCESSING",
+					WorkerID:  workerID,
+					Attempt:   attempt,
+					UpdatedAt: time.Now().UTC(),
+				}
+				if err := u.producer.Publish(ctx, u.jobStatusTopic, jobID, statusMsg); err != nil {
+					u.logger.Warn("Failed to publish job status update", "job_id", jobID, "error", err)
+				}
+			}
+		}
 	} else {
 		u.logger.Warn("Claim job denied; job already has active lease or is not in assignable status",
 			"job_id", jobID,
@@ -806,4 +850,13 @@ func (u *schedulerUseCase) RecoverExpiredLeases(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// videoIDFromPayload extracts the uploader video_id from a scheduler job payload.
+func videoIDFromPayload(payload json.RawMessage) string {
+	var p struct {
+		VideoID string `json:"video_id"`
+	}
+	_ = json.Unmarshal(payload, &p)
+	return p.VideoID
 }

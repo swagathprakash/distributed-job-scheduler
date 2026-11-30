@@ -20,6 +20,7 @@ type SchedulerConfig struct {
 	JobSubmissionDLQTopic string
 	JobResultTopic        string
 	JobResultDLQTopic     string
+	JobStatusTopic        string
 	DatabaseURL           string
 	LogLevel              string
 	LogFormat             string
@@ -190,6 +191,7 @@ func LoadSchedulerConfig() (*SchedulerConfig, error) {
 		JobSubmissionDLQTopic: getEnv("JOB_SUBMISSION_DLQ_TOPIC", "job-submissions-dlq"),
 		JobResultTopic:        getEnv("JOB_RESULT_TOPIC", "job-results"),
 		JobResultDLQTopic:     getEnv("JOB_RESULT_DLQ_TOPIC", "job-results-dlq"),
+		JobStatusTopic:        getEnv("JOB_STATUS_TOPIC", "job-status"),
 		DatabaseURL:           getEnv("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/scheduler?sslmode=disable"),
 		LogLevel:              getEnv("LOG_LEVEL", "info"),
 		LogFormat:             getEnv("LOG_FORMAT", "text"),

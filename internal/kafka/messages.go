@@ -96,3 +96,13 @@ func (m *JobResultMessage) Validate() error {
 	}
 	return nil
 }
+
+// JobStatusMessage represents a job lifecycle update published by the scheduler.
+type JobStatusMessage struct {
+	JobID     string    `json:"job_id"`
+	VideoID   string    `json:"video_id,omitempty"`
+	Status    string    `json:"status"`
+	WorkerID  string    `json:"worker_id,omitempty"`
+	Attempt   int       `json:"attempt"`
+	UpdatedAt time.Time `json:"updated_at"`
+}

@@ -76,6 +76,7 @@ func main() {
 		cfg.JobSubmissionDLQTopic,
 		cfg.JobResultTopic,
 		cfg.JobResultDLQTopic,
+		cfg.JobStatusTopic,
 	}
 	topicInitCtx, cancelTopicInit := context.WithTimeout(ctx, cfg.Timeouts.TopicInit)
 	defer cancelTopicInit()
@@ -122,8 +123,9 @@ func main() {
 		CapabilityRepo: capabilityRepo,
 		OutboxRepo:     outboxRepo,
 		Registry:       inMemoryRegistry,
-		KafkaBrokers:   cfg.KafkaBrokers,
-		Producer:       producer,
+		KafkaBrokers:    cfg.KafkaBrokers,
+		JobStatusTopic:  cfg.JobStatusTopic,
+		Producer:        producer,
 		Logger:         log,
 		Retry: usecase.RetryConfig{
 			Enabled:              cfg.Retry.Enabled,
