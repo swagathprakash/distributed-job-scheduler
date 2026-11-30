@@ -17,6 +17,7 @@ RUN addgroup -S scheduler && adduser -S scheduler -G scheduler
 
 WORKDIR /app
 COPY --from=builder /scheduler /app/scheduler
+COPY --from=builder --chown=scheduler:scheduler /app/internal/config/config.json /app/internal/config/config.json
 RUN chown scheduler:scheduler /app/scheduler
 USER scheduler
 EXPOSE 50051 8081
