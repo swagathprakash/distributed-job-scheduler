@@ -14,6 +14,8 @@ A simple, learning-first distributed job scheduler written in Go.
 - `cmd/worker`: Mock worker entrypoint.
 - `internal/config`: Environment and application configuration handling.
 - `internal/logger`: Structured logging interface wrapping `log/slog`.
+- `ui/`: Read-only operations dashboard, served by the scheduler's HTTP server
+  at `/ui/` (see `ui/README.md` for features, APIs, and local setup).
 - `proto/`: Protocol Buffer definitions for gRPC communication.
 
 ## CI/CD

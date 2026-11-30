@@ -15,6 +15,7 @@ import (
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/repository"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/worker_registry"
+	"github.com/swagathprakash/distributed-job-scheduler/ui"
 )
 
 // Server defines methods for the HTTP server lifecycle.
@@ -141,6 +142,25 @@ func New(cfg Config) (Server, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/health", s.handleStatus)
+
+	// Read-only web UI, mounted on the existing HTTP status server at /ui/.
+	// All UI code lives in the separate ui package; the scheduler's domain
+	// functionality is untouched.
+	uiHandler, err := ui.New(ui.Config{
+		DB:        cfg.DB,
+		Registry:  cfg.Registry,
+		Scheduler: cfg.Config,
+		StatusURL: fmt.Sprintf("http://127.0.0.1:%d/status", cfg.Port),
+		Logger:    cfg.Logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize UI: %w", err)
+	}
+	mux.Handle("/ui/", http.StripPrefix("/ui", uiHandler))
+	mux.HandleFunc("/ui", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/ui/", http.StatusTemporaryRedirect)
+	})
+
 	mux.HandleFunc("/", s.handleRoot)
 
 	s.server = &http.Server{

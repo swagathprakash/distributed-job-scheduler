@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Distributed Job Scheduler</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">DS</div>
+      <div class="brand-text">
+        <h1>Distributed Job Scheduler</h1>
+        <p>Read-only operations dashboard</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span class="readonly-badge" title="POST/PUT actions are not implemented">READ&nbsp;ONLY</span>
+      <span id="top-health" class="health-pill unknown" title="Checking scheduler health">checking…</span>
+      <span id="last-updated" class="last-updated"></span>
+      <button id="refresh-btn" class="btn" type="button" data-action="refresh">Refresh</button>
+      <label class="auto-refresh" title="Refresh the current view every 15 seconds">
+        <input type="checkbox" id="auto-refresh"> Auto 15s
+      </label>
+    </div>
+  </header>
+
+  <nav class="tabs" aria-label="Main navigation">
+    <a href="#/overview" data-tab="overview">Overview</a>
+    <a href="#/jobs" data-tab="jobs">Jobs</a>
+    <a href="#/workers" data-tab="workers">Workers</a>
+    <a href="#/publishing" data-tab="publishing">Publishing</a>
+    <a href="#/errors" data-tab="errors">Errors &amp; Alerts</a>
+    <a href="#/health" data-tab="health">Health &amp; Config</a>
+  </nav>
+
+  <main id="app" class="content">
+    <div class="loading-block">
+      <div class="spinner" aria-hidden="true"></div>
+      <p>Loading scheduler data…</p>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <span>Distributed Job Scheduler UI · read-only · configurable EC2 backend</span>
+    <a id="status-link" href="/status" target="_blank" rel="noopener">Raw /status JSON</a>
+  </footer>
+
+  <!-- deploy-time backend URLs; must load before app.js -->
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
