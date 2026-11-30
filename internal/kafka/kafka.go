@@ -131,20 +131,50 @@ type Producer interface {
 	Close() error
 }
 
+type ProducerRetryConfig struct {
+	MaxAttempts     int
+	InitialInterval time.Duration
+	MaxInterval     time.Duration
+}
+
+type ProducerCircuitBreakerConfig struct {
+	FailureThreshold uint32
+	SuccessThreshold uint32
+	OpenTimeout      time.Duration
+}
+
+type ProducerConfig struct {
+	Brokers        string
+	Retry          ProducerRetryConfig
+	CircuitBreaker ProducerCircuitBreakerConfig
+}
+
 // producer wraps kafka.Writer for publishing messages and implements Producer.
 type producer struct {
 	writer *kafka.Writer
 	cb     *resilience.CircuitBreaker
+	retry  ProducerRetryConfig
 }
 
-// NewProducer creates a new kafka.Writer wrapper with an integrated circuit breaker.
+// NewProducer creates a new Kafka Producer with defaults.
 func NewProducer(brokers string) Producer {
-	return NewProducerWithCircuitBreaker(brokers, nil)
+	return NewProducerWithConfig(ProducerConfig{Brokers: brokers})
 }
 
-// NewProducerWithCircuitBreaker creates a new Producer with a custom or default circuit breaker.
+// NewProducerWithCircuitBreaker preserves compatibility for callers passing a circuit breaker.
 func NewProducerWithCircuitBreaker(brokers string, cb *resilience.CircuitBreaker) Producer {
-	brokerList := strings.Split(brokers, ",")
+	p := NewProducerWithConfig(ProducerConfig{Brokers: brokers})
+	if cb != nil {
+		if pp, ok := p.(*producer); ok {
+			pp.cb = cb
+		}
+	}
+	return p
+}
+
+// NewProducerWithConfig creates a new Producer with explicit retry/circuit-breaker config.
+func NewProducerWithConfig(cfg ProducerConfig) Producer {
+	brokerList := strings.Split(cfg.Brokers, ",")
 	for i := range brokerList {
 		brokerList[i] = strings.TrimSpace(brokerList[i])
 	}
@@ -156,19 +186,35 @@ func NewProducerWithCircuitBreaker(brokers string, cb *resilience.CircuitBreaker
 		Async:        false,
 	}
 
-	if cb == nil {
-		cb = resilience.NewCircuitBreaker(resilience.CircuitBreakerConfig{
-			Name:             "kafka-producer",
-			FailureThreshold: 5,
-			SuccessThreshold: 1,
-			OpenTimeout:      10 * time.Second,
-		})
+	retryCfg := cfg.Retry
+	if retryCfg.MaxAttempts <= 0 {
+		retryCfg.MaxAttempts = 2
+	}
+	if retryCfg.InitialInterval <= 0 {
+		retryCfg.InitialInterval = 100 * time.Millisecond
+	}
+	if retryCfg.MaxInterval <= 0 {
+		retryCfg.MaxInterval = 500 * time.Millisecond
+	}
+	cbCfg := cfg.CircuitBreaker
+	if cbCfg.FailureThreshold == 0 {
+		cbCfg.FailureThreshold = 5
+	}
+	if cbCfg.SuccessThreshold == 0 {
+		cbCfg.SuccessThreshold = 1
+	}
+	if cbCfg.OpenTimeout <= 0 {
+		cbCfg.OpenTimeout = 10 * time.Second
 	}
 
-	return &producer{
-		writer: writer,
-		cb:     cb,
-	}
+	cb := resilience.NewCircuitBreaker(resilience.CircuitBreakerConfig{
+		Name:             "kafka-producer",
+		FailureThreshold: cbCfg.FailureThreshold,
+		SuccessThreshold: cbCfg.SuccessThreshold,
+		OpenTimeout:      cbCfg.OpenTimeout,
+	})
+
+	return &producer{writer: writer, cb: cb, retry: retryCfg}
 }
 
 // CircuitBreaker returns the underlying circuit breaker.
@@ -196,9 +242,9 @@ func (p *producer) PublishRaw(ctx context.Context, topic, key string, payload []
 
 	return p.cb.Execute(ctx, func(opCtx context.Context) error {
 		return resilience.Retry(opCtx, resilience.RetryConfig{
-			MaxAttempts:     2,
-			InitialInterval: 100 * time.Millisecond,
-			MaxInterval:     500 * time.Millisecond,
+			MaxAttempts:     p.retry.MaxAttempts,
+			InitialInterval: p.retry.InitialInterval,
+			MaxInterval:     p.retry.MaxInterval,
 			Multiplier:      2.0,
 		}, func(rCtx context.Context) error {
 			return p.writer.WriteMessages(rCtx, msg)

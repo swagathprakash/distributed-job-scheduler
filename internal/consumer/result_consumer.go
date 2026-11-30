@@ -17,23 +17,37 @@ import (
 
 // ResultConsumerConfig holds configuration for the job result consumer.
 type ResultConsumerConfig struct {
-	Brokers          string
-	Topic            string
-	GroupID          string
-	DLQTopic         string
-	Producer         kafka.Producer
-	Consumer         kafka.Consumer
-	SchedulerUseCase usecase.SchedulerUseCase
-	Logger           logger.Logger
+	Brokers                   string
+	Topic                     string
+	GroupID                   string
+	DLQTopic                  string
+	Producer                  kafka.Producer
+	Consumer                  kafka.Consumer
+	SchedulerUseCase          usecase.SchedulerUseCase
+	Logger                    logger.Logger
+	OnFatal                   func(error)
+	ProcessingMaxAttempts     int
+	ProcessingInitialInterval time.Duration
+	ProcessingMaxInterval     time.Duration
+	DLQPublishMaxAttempts     int
+	DLQPublishInitialInterval time.Duration
+	DLQPublishMaxInterval     time.Duration
 }
 
 // ResultConsumer consumes job execution results from Kafka and passes them to the use case.
 type ResultConsumer struct {
-	consumer kafka.Consumer
-	producer kafka.Producer
-	dlqTopic string
-	useCase  usecase.SchedulerUseCase
-	logger   logger.Logger
+	consumer                  kafka.Consumer
+	producer                  kafka.Producer
+	dlqTopic                  string
+	useCase                   usecase.SchedulerUseCase
+	logger                    logger.Logger
+	onFatal                   func(error)
+	processingMaxAttempts     int
+	processingInitialInterval time.Duration
+	processingMaxInterval     time.Duration
+	dlqPublishMaxAttempts     int
+	dlqPublishInitialInterval time.Duration
+	dlqPublishMaxInterval     time.Duration
 }
 
 // NewResultConsumer creates a new ResultConsumer instance.
@@ -62,12 +76,43 @@ func NewResultConsumer(cfg ResultConsumerConfig) *ResultConsumer {
 		})
 	}
 
+	maxAttempts := cfg.ProcessingMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultProcessingMaxAttempts
+	}
+	procInit := cfg.ProcessingInitialInterval
+	if procInit <= 0 {
+		procInit = defaultProcessingInitialInterval
+	}
+	procMax := cfg.ProcessingMaxInterval
+	if procMax <= 0 {
+		procMax = defaultProcessingMaxInterval
+	}
+	dlqAttempts := cfg.DLQPublishMaxAttempts
+	if dlqAttempts <= 0 {
+		dlqAttempts = defaultDLQPublishMaxAttempts
+	}
+	dlqInit := cfg.DLQPublishInitialInterval
+	if dlqInit <= 0 {
+		dlqInit = defaultDLQPublishInitialInterval
+	}
+	dlqMax := cfg.DLQPublishMaxInterval
+	if dlqMax <= 0 {
+		dlqMax = defaultDLQPublishMaxInterval
+	}
 	return &ResultConsumer{
-		consumer: c,
-		producer: cfg.Producer,
-		dlqTopic: dlqTopic,
-		useCase:  cfg.SchedulerUseCase,
-		logger:   cfg.Logger,
+		consumer:                  c,
+		producer:                  cfg.Producer,
+		dlqTopic:                  dlqTopic,
+		useCase:                   cfg.SchedulerUseCase,
+		logger:                    cfg.Logger,
+		onFatal:                   cfg.OnFatal,
+		processingMaxAttempts:     maxAttempts,
+		processingInitialInterval: procInit,
+		processingMaxInterval:     procMax,
+		dlqPublishMaxAttempts:     dlqAttempts,
+		dlqPublishInitialInterval: dlqInit,
+		dlqPublishMaxInterval:     dlqMax,
 	}
 }
 
@@ -100,9 +145,9 @@ func (rc *ResultConsumer) routeToDLQ(ctx context.Context, msg kafkaGo.Message, r
 	}
 
 	err = resilience.Retry(ctx, resilience.RetryConfig{
-		MaxAttempts:     5,
-		InitialInterval: 200 * time.Millisecond,
-		MaxInterval:     2 * time.Second,
+		MaxAttempts:     rc.dlqPublishMaxAttempts,
+		InitialInterval: rc.dlqPublishInitialInterval,
+		MaxInterval:     rc.dlqPublishMaxInterval,
 		Multiplier:      2.0,
 	}, func(rCtx context.Context) error {
 		return rc.producer.PublishRaw(rCtx, rc.dlqTopic, string(msg.Key), dlqBytes)
@@ -119,12 +164,7 @@ func (rc *ResultConsumer) routeToDLQ(ctx context.Context, msg kafkaGo.Message, r
 func (rc *ResultConsumer) Start(ctx context.Context) error {
 	rc.logger.Info("Starting Scheduler job result consumer loop...")
 
-	backoff := resilience.NewExponentialBackoff(resilience.RetryConfig{
-		InitialInterval:     500 * time.Millisecond,
-		MaxInterval:         30 * time.Second,
-		Multiplier:          1.5,
-		RandomizationFactor: 0.1,
-	})
+	backoff := resilience.NewExponentialBackoff(resilience.FetchBackoffConfig())
 
 	for {
 		select {
@@ -149,7 +189,11 @@ func (rc *ResultConsumer) Start(ctx context.Context) error {
 			}
 			// fatal after sustained fetch failures
 			if backoff.CurrentInterval() >= 30*time.Second {
-				return fmt.Errorf("result consumer sustained fetch failures: %w", err)
+				fatalErr := fmt.Errorf("result consumer sustained fetch failures: %w", err)
+				if rc.onFatal != nil {
+					rc.onFatal(fatalErr)
+				}
+				return fatalErr
 			}
 			continue
 		}
@@ -199,14 +243,9 @@ func (rc *ResultConsumer) Start(ctx context.Context) error {
 }
 
 func (rc *ResultConsumer) processWithRetry(ctx context.Context, msg kafkaGo.Message, result kafka.JobResultMessage) error {
-	retryBackoff := resilience.NewExponentialBackoff(resilience.RetryConfig{
-		InitialInterval:     500 * time.Millisecond,
-		MaxInterval:         10 * time.Second,
-		Multiplier:          1.5,
-		RandomizationFactor: 0.1,
-	})
+	retryBackoff := resilience.NewExponentialBackoff(resilience.ProcessingBackoffConfig(rc.processingInitialInterval, rc.processingMaxInterval))
 
-	for attempt := 1; attempt <= maxProcessingAttempts; attempt++ {
+	for attempt := 1; attempt <= rc.processingMaxAttempts; attempt++ {
 		err := rc.useCase.ProcessJobResult(ctx, result)
 		if err == nil {
 			return nil
@@ -219,13 +258,13 @@ func (rc *ResultConsumer) processWithRetry(ctx context.Context, msg kafkaGo.Mess
 		rc.logger.Error("Temporary processing error for job result",
 			"job_id", result.JobID,
 			"attempt", attempt,
-			"max_attempts", maxProcessingAttempts,
+			"max_attempts", rc.processingMaxAttempts,
 			"error", err,
 			"offset", msg.Offset,
 		)
 
-		if attempt == maxProcessingAttempts {
-			reason := fmt.Sprintf("processing failed after %d attempts: %v", maxProcessingAttempts, err)
+		if attempt == rc.processingMaxAttempts {
+			reason := fmt.Sprintf("processing failed after %d attempts: %v", rc.processingMaxAttempts, err)
 			if dlqErr := rc.routeToDLQ(ctx, msg, reason); dlqErr != nil {
 				return dlqErr
 			}

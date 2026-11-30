@@ -26,27 +26,48 @@ type DeadLetterMessage struct {
 	FailedAt          time.Time `json:"failed_at"`
 }
 
-const maxProcessingAttempts = 5
+const (
+	defaultProcessingMaxAttempts     = 5
+	defaultProcessingInitialInterval = 500 * time.Millisecond
+	defaultProcessingMaxInterval     = 10 * time.Second
+	defaultDLQPublishMaxAttempts     = 5
+	defaultDLQPublishInitialInterval = 200 * time.Millisecond
+	defaultDLQPublishMaxInterval     = 2 * time.Second
+)
 
 // SubmissionConsumerConfig holds configuration for the job submission consumer.
 type SubmissionConsumerConfig struct {
-	Brokers          string
-	Topic            string
-	GroupID          string
-	DLQTopic         string
-	Producer         kafka.Producer
-	Consumer         kafka.Consumer
-	SchedulerUseCase usecase.SchedulerUseCase
-	Logger           logger.Logger
+	Brokers                   string
+	Topic                     string
+	GroupID                   string
+	DLQTopic                  string
+	Producer                  kafka.Producer
+	Consumer                  kafka.Consumer
+	SchedulerUseCase          usecase.SchedulerUseCase
+	Logger                    logger.Logger
+	OnFatal                   func(error)
+	ProcessingMaxAttempts     int
+	ProcessingInitialInterval time.Duration
+	ProcessingMaxInterval     time.Duration
+	DLQPublishMaxAttempts     int
+	DLQPublishInitialInterval time.Duration
+	DLQPublishMaxInterval     time.Duration
 }
 
 // SubmissionConsumer consumes job submissions from Kafka and passes them to the use case.
 type SubmissionConsumer struct {
-	consumer kafka.Consumer
-	producer kafka.Producer
-	dlqTopic string
-	useCase  usecase.SchedulerUseCase
-	logger   logger.Logger
+	consumer                  kafka.Consumer
+	producer                  kafka.Producer
+	dlqTopic                  string
+	useCase                   usecase.SchedulerUseCase
+	logger                    logger.Logger
+	onFatal                   func(error)
+	processingMaxAttempts     int
+	processingInitialInterval time.Duration
+	processingMaxInterval     time.Duration
+	dlqPublishMaxAttempts     int
+	dlqPublishInitialInterval time.Duration
+	dlqPublishMaxInterval     time.Duration
 }
 
 // NewSubmissionConsumer creates a new SubmissionConsumer instance.
@@ -70,12 +91,43 @@ func NewSubmissionConsumer(cfg SubmissionConsumerConfig) *SubmissionConsumer {
 		})
 	}
 
+	maxAttempts := cfg.ProcessingMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultProcessingMaxAttempts
+	}
+	procInit := cfg.ProcessingInitialInterval
+	if procInit <= 0 {
+		procInit = defaultProcessingInitialInterval
+	}
+	procMax := cfg.ProcessingMaxInterval
+	if procMax <= 0 {
+		procMax = defaultProcessingMaxInterval
+	}
+	dlqAttempts := cfg.DLQPublishMaxAttempts
+	if dlqAttempts <= 0 {
+		dlqAttempts = defaultDLQPublishMaxAttempts
+	}
+	dlqInit := cfg.DLQPublishInitialInterval
+	if dlqInit <= 0 {
+		dlqInit = defaultDLQPublishInitialInterval
+	}
+	dlqMax := cfg.DLQPublishMaxInterval
+	if dlqMax <= 0 {
+		dlqMax = defaultDLQPublishMaxInterval
+	}
 	return &SubmissionConsumer{
-		consumer: c,
-		producer: cfg.Producer,
-		dlqTopic: dlqTopic,
-		useCase:  cfg.SchedulerUseCase,
-		logger:   cfg.Logger,
+		consumer:                  c,
+		producer:                  cfg.Producer,
+		dlqTopic:                  dlqTopic,
+		useCase:                   cfg.SchedulerUseCase,
+		logger:                    cfg.Logger,
+		onFatal:                   cfg.OnFatal,
+		processingMaxAttempts:     maxAttempts,
+		processingInitialInterval: procInit,
+		processingMaxInterval:     procMax,
+		dlqPublishMaxAttempts:     dlqAttempts,
+		dlqPublishInitialInterval: dlqInit,
+		dlqPublishMaxInterval:     dlqMax,
 	}
 }
 
@@ -108,9 +160,9 @@ func (sc *SubmissionConsumer) routeToDLQ(ctx context.Context, msg kafkaGo.Messag
 	}
 
 	err = resilience.Retry(ctx, resilience.RetryConfig{
-		MaxAttempts:     5,
-		InitialInterval: 200 * time.Millisecond,
-		MaxInterval:     2 * time.Second,
+		MaxAttempts:     sc.dlqPublishMaxAttempts,
+		InitialInterval: sc.dlqPublishInitialInterval,
+		MaxInterval:     sc.dlqPublishMaxInterval,
 		Multiplier:      2.0,
 	}, func(rCtx context.Context) error {
 		return sc.producer.PublishRaw(rCtx, sc.dlqTopic, string(msg.Key), dlqBytes)
@@ -127,12 +179,7 @@ func (sc *SubmissionConsumer) routeToDLQ(ctx context.Context, msg kafkaGo.Messag
 func (sc *SubmissionConsumer) Start(ctx context.Context) error {
 	sc.logger.Info("Starting Scheduler job submission consumer loop...")
 
-	backoff := resilience.NewExponentialBackoff(resilience.RetryConfig{
-		InitialInterval:     500 * time.Millisecond,
-		MaxInterval:         30 * time.Second,
-		Multiplier:          1.5,
-		RandomizationFactor: 0.1,
-	})
+	backoff := resilience.NewExponentialBackoff(resilience.FetchBackoffConfig())
 
 	for {
 		select {
@@ -203,14 +250,9 @@ func (sc *SubmissionConsumer) Start(ctx context.Context) error {
 }
 
 func (sc *SubmissionConsumer) processWithRetry(ctx context.Context, msg kafkaGo.Message, submission kafka.JobSubmissionMessage) error {
-	retryBackoff := resilience.NewExponentialBackoff(resilience.RetryConfig{
-		InitialInterval:     500 * time.Millisecond,
-		MaxInterval:         10 * time.Second,
-		Multiplier:          1.5,
-		RandomizationFactor: 0.1,
-	})
+	retryBackoff := resilience.NewExponentialBackoff(resilience.ProcessingBackoffConfig(sc.processingInitialInterval, sc.processingMaxInterval))
 
-	for attempt := 1; attempt <= maxProcessingAttempts; attempt++ {
+	for attempt := 1; attempt <= sc.processingMaxAttempts; attempt++ {
 		err := sc.useCase.ProcessJobSubmission(ctx, submission)
 		if err == nil {
 			return nil
@@ -223,13 +265,13 @@ func (sc *SubmissionConsumer) processWithRetry(ctx context.Context, msg kafkaGo.
 		sc.logger.Error("Temporary processing error for job submission",
 			"job_id", submission.JobID,
 			"attempt", attempt,
-			"max_attempts", maxProcessingAttempts,
+			"max_attempts", sc.processingMaxAttempts,
 			"error", err,
 			"offset", msg.Offset,
 		)
 
-		if attempt == maxProcessingAttempts {
-			reason := fmt.Sprintf("processing failed after %d attempts: %v", maxProcessingAttempts, err)
+		if attempt == sc.processingMaxAttempts {
+			reason := fmt.Sprintf("processing failed after %d attempts: %v", sc.processingMaxAttempts, err)
 			if dlqErr := sc.routeToDLQ(ctx, msg, reason); dlqErr != nil {
 				return dlqErr
 			}

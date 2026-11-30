@@ -87,6 +87,16 @@ func (m *mockOutboxRepo) FetchStranded(ctx context.Context, maxRetries int, limi
 	return nil, nil
 }
 
+func init() {
+	resilience.ConfigurePresets(resilience.PresetConfig{
+		Quick:            resilience.RetryConfig{MaxAttempts: 3, InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2.0},
+		Commit:           resilience.RetryConfig{MaxAttempts: 3, InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2.0},
+		FetchBackoff:     resilience.RetryConfig{InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 1.5, RandomizationFactor: 0.1},
+		WorkerRegister:   resilience.RetryConfig{MaxAttempts: 3, InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2.0},
+		WorkerReRegister: resilience.RetryConfig{MaxAttempts: 3, InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2.0},
+	})
+}
+
 func TestPublisher_CircuitBreakerHaltsBatch(t *testing.T) {
 	cb := resilience.NewCircuitBreaker(resilience.CircuitBreakerConfig{
 		Name:             "test-outbox-cb",

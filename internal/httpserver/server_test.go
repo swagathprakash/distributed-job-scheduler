@@ -68,8 +68,11 @@ func TestHandleStatus_HealthyDB_KafkaDown(t *testing.T) {
 		KafkaBrokers:       "127.0.0.1:59999", // Unreachable port for test
 		JobSubmissionTopic: "job-submissions",
 		JobResultTopic:     "job-results",
-		RetryEnabled:       true,
-		MaxRetryAttempts:   3,
+		Retry: config.RetryConfig{
+			Enabled:        true,
+			MaxJobAttempts: 3,
+		},
+		Outbox: config.OutboxConfig{MaxRetries: 5},
 	}
 
 	mockDatabase := &mockDB{pingErr: nil}

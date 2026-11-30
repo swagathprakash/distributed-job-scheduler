@@ -11,6 +11,7 @@ import (
 	"github.com/swagathprakash/distributed-job-scheduler/internal/consumer"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/kafka"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/logger"
+	"github.com/swagathprakash/distributed-job-scheduler/internal/resilience"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/usecase"
 	"github.com/swagathprakash/distributed-job-scheduler/internal/worker_registry"
 )
@@ -100,6 +101,16 @@ func (m *mockSchedulerUseCase) RecoverExpiredLeases(ctx context.Context) error {
 
 func (m *mockSchedulerUseCase) DispatchPendingJobs(ctx context.Context) error {
 	return nil
+}
+
+func init() {
+	resilience.ConfigurePresets(resilience.PresetConfig{
+		Quick:            resilience.RetryConfig{MaxAttempts: 3, InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2.0},
+		Commit:           resilience.RetryConfig{MaxAttempts: 3, InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2.0},
+		FetchBackoff:     resilience.RetryConfig{InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 1.5, RandomizationFactor: 0.1},
+		WorkerRegister:   resilience.RetryConfig{MaxAttempts: 3, InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2.0},
+		WorkerReRegister: resilience.RetryConfig{MaxAttempts: 3, InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2.0},
+	})
 }
 
 func TestSubmissionConsumer_RecoversAfterTransientFetchErrors(t *testing.T) {

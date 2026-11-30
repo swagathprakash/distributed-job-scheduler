@@ -1,0 +1,47 @@
+{
+  "retry": {
+    "enabled": true,
+    "max_job_attempts": 3,
+    "processing_max_attempts": 5,
+    "processing_initial_interval_ms": 500,
+    "processing_max_interval_ms": 10000,
+    "dlq_publish_max_attempts": 5,
+    "dlq_publish_initial_interval_ms": 200,
+    "dlq_publish_max_interval_ms": 2000,
+    "kafka_publish_max_attempts": 2,
+    "kafka_publish_initial_interval_ms": 100,
+    "kafka_publish_max_interval_ms": 500,
+    "presets": {
+      "quick": {"max_attempts": 3, "initial_interval_ms": 100, "max_interval_ms": 1000, "multiplier": 2.0, "randomization_factor": 0.1},
+      "commit": {"max_attempts": 3, "initial_interval_ms": 100, "max_interval_ms": 500, "multiplier": 2.0, "randomization_factor": 0.1},
+      "fetch_backoff": {"initial_interval_ms": 500, "max_interval_ms": 30000, "multiplier": 1.5, "randomization_factor": 0.1},
+      "worker_register": {"max_attempts": 5, "initial_interval_ms": 1000, "max_interval_ms": 5000, "multiplier": 1.5, "randomization_factor": 0.1},
+      "worker_reregister": {"max_attempts": 3, "initial_interval_ms": 500, "max_interval_ms": 2000, "multiplier": 2.0, "randomization_factor": 0.1}
+    }
+  },
+  "outbox": {
+    "poll_interval_ms": 2000,
+    "batch_size": 50,
+    "max_retries": 5,
+    "publish_timeout_ms": 5000,
+    "mark_timeout_ms": 3000
+  },
+  "recovery": {
+    "dispatch_claim_timeout_seconds": 30,
+    "worker_lease_duration_seconds": 30,
+    "lease_recovery_interval_ms": 5000,
+    "pending_dispatch_interval_ms": 5000,
+    "reaper_interval_ms": 5000,
+    "reaper_stale_timeout_seconds": 15
+  },
+  "circuit_breaker": {
+    "kafka_failure_threshold": 5,
+    "kafka_success_threshold": 1,
+    "kafka_open_timeout_ms": 10000
+  },
+  "timeouts": {
+    "topic_init_ms": 10000,
+    "startup_recovery_ms": 10000,
+    "shutdown_ms": 5000
+  }
+}

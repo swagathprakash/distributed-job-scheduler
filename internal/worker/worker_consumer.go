@@ -138,12 +138,7 @@ func (m *ConsumerManager) runConsumer(ctx context.Context, c *capabilityConsumer
 		"group", c.groupID,
 	)
 
-	backoff := resilience.NewExponentialBackoff(resilience.RetryConfig{
-		InitialInterval:     500 * time.Millisecond,
-		MaxInterval:         30 * time.Second,
-		Multiplier:          1.5,
-		RandomizationFactor: 0.1,
-	})
+	backoff := resilience.NewExponentialBackoff(resilience.FetchBackoffConfig())
 
 	for {
 		select {
@@ -181,10 +176,7 @@ func (m *ConsumerManager) runConsumer(ctx context.Context, c *capabilityConsumer
 				"payload", string(msg.Value),
 			)
 			// Commit malformed message to avoid poisoning the partition
-			commitErr := resilience.Retry(ctx, resilience.RetryConfig{
-				MaxAttempts:     3,
-				InitialInterval: 100 * time.Millisecond,
-			}, func(rCtx context.Context) error {
+			commitErr := resilience.Retry(ctx, resilience.CommitRetryConfig(), func(rCtx context.Context) error {
 				return c.consumer.CommitMessages(rCtx, msg)
 			})
 			if commitErr != nil {
@@ -195,10 +187,7 @@ func (m *ConsumerManager) runConsumer(ctx context.Context, c *capabilityConsumer
 
 		if err := assignment.Validate(); err != nil {
 			m.logger.Error("Invalid job assignment received", "error", err, "job_id", assignment.JobID)
-			commitErr := resilience.Retry(ctx, resilience.RetryConfig{
-				MaxAttempts:     3,
-				InitialInterval: 100 * time.Millisecond,
-			}, func(rCtx context.Context) error {
+			commitErr := resilience.Retry(ctx, resilience.CommitRetryConfig(), func(rCtx context.Context) error {
 				return c.consumer.CommitMessages(rCtx, msg)
 			})
 			if commitErr != nil {
@@ -353,10 +342,7 @@ func (m *ConsumerManager) executeMockJob(ctx context.Context, consumer scheduler
 	commitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	commitErr := resilience.Retry(commitCtx, resilience.RetryConfig{
-		MaxAttempts:     3,
-		InitialInterval: 100 * time.Millisecond,
-	}, func(rCtx context.Context) error {
+	commitErr := resilience.Retry(commitCtx, resilience.CommitRetryConfig(), func(rCtx context.Context) error {
 		return consumer.CommitMessages(rCtx, msg)
 	})
 	if commitErr != nil {

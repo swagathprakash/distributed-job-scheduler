@@ -57,12 +57,7 @@ func main() {
 
 	// 3. Register worker with scheduler (using retry with backoff)
 	var resp *pb.RegisterWorkerResponse
-	err = resilience.Retry(ctx, resilience.RetryConfig{
-		MaxAttempts:     5,
-		InitialInterval: 1 * time.Second,
-		MaxInterval:     5 * time.Second,
-		Multiplier:      1.5,
-	}, func(rCtx context.Context) error {
+	err = resilience.Retry(ctx, resilience.WorkerRegisterRetryConfig(), func(rCtx context.Context) error {
 		regCtx, cancel := context.WithTimeout(rCtx, 5*time.Second)
 		defer cancel()
 
@@ -151,11 +146,7 @@ func main() {
 
 				if stream == nil {
 					// Re-register first to ensure ACTIVE status in DB and scheduler registry
-					reRegErr := resilience.Retry(ctx, resilience.RetryConfig{
-						MaxAttempts:     3,
-						InitialInterval: 500 * time.Millisecond,
-						MaxInterval:     2 * time.Second,
-					}, func(rCtx context.Context) error {
+					reRegErr := resilience.Retry(ctx, resilience.WorkerReRegisterRetryConfig(), func(rCtx context.Context) error {
 						reRegCtx, cancelReReg := context.WithTimeout(rCtx, 3*time.Second)
 						defer cancelReReg()
 						_, rErr := grpcClient.RegisterWorker(reRegCtx, &pb.RegisterWorkerRequest{

@@ -9,6 +9,16 @@ import (
 	"github.com/swagathprakash/distributed-job-scheduler/internal/resilience"
 )
 
+func init() {
+	resilience.ConfigurePresets(resilience.PresetConfig{
+		Quick:            resilience.RetryConfig{MaxAttempts: 3, InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2.0},
+		Commit:           resilience.RetryConfig{MaxAttempts: 3, InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2.0},
+		FetchBackoff:     resilience.RetryConfig{InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 1.5, RandomizationFactor: 0.1},
+		WorkerRegister:   resilience.RetryConfig{MaxAttempts: 3, InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2.0},
+		WorkerReRegister: resilience.RetryConfig{MaxAttempts: 3, InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2.0},
+	})
+}
+
 func TestExponentialBackoff_GrowthAndReset(t *testing.T) {
 	bo := resilience.NewExponentialBackoff(resilience.RetryConfig{
 		InitialInterval:     10 * time.Millisecond,
@@ -70,6 +80,7 @@ func TestRetry_ExhaustsMaxAttempts(t *testing.T) {
 		MaxAttempts:     3,
 		InitialInterval: 5 * time.Millisecond,
 		MaxInterval:     15 * time.Millisecond,
+		Multiplier:      2.0,
 	}
 
 	expectedErr := errors.New("permanent failure")
@@ -91,6 +102,8 @@ func TestWithRetry_Wrapper(t *testing.T) {
 	cfg := resilience.RetryConfig{
 		MaxAttempts:     3,
 		InitialInterval: 5 * time.Millisecond,
+		MaxInterval:     20 * time.Millisecond,
+		Multiplier:      2.0,
 	}
 
 	wrapped := resilience.WithRetry(cfg, func(ctx context.Context) error {

@@ -79,8 +79,9 @@ type SchedulerUseCase interface {
 
 // RetryConfig holds parameters for scheduler job retry behavior.
 type RetryConfig struct {
-	Enabled     bool
-	MaxAttempts int
+	Enabled              bool
+	MaxAttempts          int
+	DispatchClaimTimeout time.Duration
 }
 
 type schedulerUseCase struct {
@@ -362,7 +363,11 @@ func (u *schedulerUseCase) DispatchJob(ctx context.Context, input DispatchJobInp
 		return false, fmt.Errorf("failed to marshal assignment for outbox: %w", err)
 	}
 
-	dispatchLeaseExpiry := time.Now().UTC().Add(30 * time.Second)
+	dispatchClaimTimeout := u.retryConfig.DispatchClaimTimeout
+	if dispatchClaimTimeout <= 0 {
+		dispatchClaimTimeout = 30 * time.Second
+	}
+	dispatchLeaseExpiry := time.Now().UTC().Add(dispatchClaimTimeout)
 
 	var dispatched bool
 	err = u.db.ExecTx(ctx, func(tx *sql.Tx) error {

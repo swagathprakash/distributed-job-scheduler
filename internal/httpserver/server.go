@@ -232,8 +232,8 @@ func (s *httpServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		outboxCtx, cancelOutbox := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancelOutbox()
 		maxRetries := 5
-		if s.cfg != nil && s.cfg.OutboxMaxRetries > 0 {
-			maxRetries = s.cfg.OutboxMaxRetries
+		if s.cfg != nil && s.cfg.Outbox.MaxRetries > 0 {
+			maxRetries = s.cfg.Outbox.MaxRetries
 		}
 		if count, err := s.outboxRepo.CountStranded(outboxCtx, maxRetries); err == nil {
 			outboxStatus.StrandedCount = count
@@ -282,8 +282,8 @@ func (s *httpServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Configuration: ConfigurationStatus{
 			GRPCPort:           s.cfg.GRPCPort,
 			HTTPPort:           s.cfg.HTTPPort,
-			RetryEnabled:       s.cfg.RetryEnabled,
-			MaxRetryAttempts:   s.cfg.MaxRetryAttempts,
+			RetryEnabled:       s.cfg.Retry.Enabled,
+			MaxRetryAttempts:   s.cfg.Retry.MaxJobAttempts,
 			JobSubmissionTopic: s.cfg.JobSubmissionTopic,
 			JobResultTopic:     s.cfg.JobResultTopic,
 		},

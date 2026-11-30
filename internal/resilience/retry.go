@@ -12,28 +12,37 @@ import (
 // RetryConfig holds parameters for exponential backoff retry execution.
 type RetryConfig struct {
 	MaxAttempts         int                  // Maximum attempts. If <= 0, retries indefinitely until ctx is canceled.
-	InitialInterval     time.Duration        // Initial delay before first retry (default: 500ms).
-	MaxInterval         time.Duration        // Maximum delay between retries (default: 30s).
-	Multiplier          float64              // Backoff multiplier (default: 1.5).
-	RandomizationFactor float64              // Jitter factor [0.0, 1.0] (default: 0.2 for +/- 20%).
+	InitialInterval     time.Duration        // Initial delay before first retry.
+	MaxInterval         time.Duration        // Maximum delay between retries.
+	Multiplier          float64              // Backoff multiplier.
+	RandomizationFactor float64              // Jitter factor [0.0, 1.0].
 	Retryable           func(err error) bool // Optional predicate. If false, stop retrying.
 }
 
-func (c RetryConfig) withDefaults() RetryConfig {
-	cfg := c
-	if cfg.InitialInterval <= 0 {
-		cfg.InitialInterval = 500 * time.Millisecond
-	}
-	if cfg.MaxInterval <= 0 {
-		cfg.MaxInterval = 30 * time.Second
-	}
-	if cfg.Multiplier <= 1.0 {
-		cfg.Multiplier = 1.5
-	}
-	if cfg.RandomizationFactor < 0 || cfg.RandomizationFactor > 1.0 {
-		cfg.RandomizationFactor = 0.2
-	}
-	return cfg
+// PresetConfig holds configurable retry presets loaded from config files.
+type PresetConfig struct {
+	Quick            RetryConfig
+	Commit           RetryConfig
+	FetchBackoff     RetryConfig
+	WorkerRegister   RetryConfig
+	WorkerReRegister RetryConfig
+}
+
+var presets PresetConfig
+
+// ConfigurePresets sets package retry presets from config.
+func ConfigurePresets(cfg PresetConfig) {
+	presets = cfg
+}
+
+func QuickRetryConfig() RetryConfig            { return presets.Quick }
+func CommitRetryConfig() RetryConfig           { return presets.Commit }
+func FetchBackoffConfig() RetryConfig          { return presets.FetchBackoff }
+func WorkerRegisterRetryConfig() RetryConfig   { return presets.WorkerRegister }
+func WorkerReRegisterRetryConfig() RetryConfig { return presets.WorkerReRegister }
+
+func ProcessingBackoffConfig(initial, max time.Duration) RetryConfig {
+	return RetryConfig{InitialInterval: initial, MaxInterval: max, Multiplier: 1.5, RandomizationFactor: 0.1}
 }
 
 // ExponentialBackoff computes backoff intervals with jitter across retries.
@@ -45,10 +54,9 @@ type ExponentialBackoff struct {
 
 // NewExponentialBackoff creates a new ExponentialBackoff instance.
 func NewExponentialBackoff(cfg RetryConfig) *ExponentialBackoff {
-	validCfg := cfg.withDefaults()
 	return &ExponentialBackoff{
-		cfg:             validCfg,
-		currentInterval: validCfg.InitialInterval,
+		cfg:             cfg,
+		currentInterval: cfg.InitialInterval,
 	}
 }
 
@@ -110,8 +118,7 @@ func (b *ExponentialBackoff) Sleep(ctx context.Context, d time.Duration) error {
 
 // Retry executes the given operation with exponential backoff and jitter.
 func Retry(ctx context.Context, cfg RetryConfig, op func(ctx context.Context) error) error {
-	validCfg := cfg.withDefaults()
-	backoff := NewExponentialBackoff(validCfg)
+	backoff := NewExponentialBackoff(cfg)
 
 	var attempt int
 	for {
@@ -125,16 +132,15 @@ func Retry(ctx context.Context, cfg RetryConfig, op func(ctx context.Context) er
 			return nil
 		}
 
-		// Don't retry if context is done or EOF
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) {
 			return err
 		}
 
-		if validCfg.Retryable != nil && !validCfg.Retryable(err) {
+		if cfg.Retryable != nil && !cfg.Retryable(err) {
 			return err
 		}
 
-		if validCfg.MaxAttempts > 0 && attempt >= validCfg.MaxAttempts {
+		if cfg.MaxAttempts > 0 && attempt >= cfg.MaxAttempts {
 			return err
 		}
 

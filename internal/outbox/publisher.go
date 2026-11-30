@@ -16,26 +16,30 @@ import (
 // It is the only component that calls kafka.Producer.PublishRaw() for assignments.
 // It runs as a background goroutine in the scheduler process.
 type Publisher struct {
-	outboxRepo   repository.OutboxRepository
-	producer     kafka.Producer
-	logger       logger.Logger
-	pollInterval time.Duration
-	batchSize    int
-	maxRetries   int
-	baseBackoff  time.Duration
-	maxBackoff   time.Duration
+	outboxRepo     repository.OutboxRepository
+	producer       kafka.Producer
+	logger         logger.Logger
+	pollInterval   time.Duration
+	batchSize      int
+	maxRetries     int
+	baseBackoff    time.Duration
+	maxBackoff     time.Duration
+	publishTimeout time.Duration
+	markTimeout    time.Duration
 }
 
 // PublisherConfig holds dependencies for the OutboxPublisher.
 type PublisherConfig struct {
-	OutboxRepo   repository.OutboxRepository
-	Producer     kafka.Producer
-	Logger       logger.Logger
-	PollInterval time.Duration // How often to poll. Default: 5 seconds.
-	BatchSize    int           // How many rows to process per poll. Default: 50.
-	MaxRetries   int           // Max publish attempts before marking event permanently failed. Default: 5.
-	BaseBackoff  time.Duration // Initial retry backoff interval. Default: 1s.
-	MaxBackoff   time.Duration // Maximum retry backoff interval. Default: 60s.
+	OutboxRepo     repository.OutboxRepository
+	Producer       kafka.Producer
+	Logger         logger.Logger
+	PollInterval   time.Duration // Default: 2s.
+	BatchSize      int           // Default: 50.
+	MaxRetries     int           // Default: 5.
+	BaseBackoff    time.Duration // Default: 1s.
+	MaxBackoff     time.Duration // Default: 60s.
+	PublishTimeout time.Duration // Default: 5s.
+	MarkTimeout    time.Duration // Default: 3s.
 }
 
 // NewPublisher creates a new OutboxPublisher.
@@ -60,15 +64,25 @@ func NewPublisher(cfg PublisherConfig) *Publisher {
 	if maxBackoff <= 0 {
 		maxBackoff = 60 * time.Second
 	}
+	publishTimeout := cfg.PublishTimeout
+	if publishTimeout <= 0 {
+		publishTimeout = 5 * time.Second
+	}
+	markTimeout := cfg.MarkTimeout
+	if markTimeout <= 0 {
+		markTimeout = 3 * time.Second
+	}
 	return &Publisher{
-		outboxRepo:   cfg.OutboxRepo,
-		producer:     cfg.Producer,
-		logger:       cfg.Logger,
-		pollInterval: pollInterval,
-		batchSize:    batchSize,
-		maxRetries:   maxRetries,
-		baseBackoff:  baseBackoff,
-		maxBackoff:   maxBackoff,
+		outboxRepo:     cfg.OutboxRepo,
+		producer:       cfg.Producer,
+		logger:         cfg.Logger,
+		pollInterval:   pollInterval,
+		batchSize:      batchSize,
+		maxRetries:     maxRetries,
+		baseBackoff:    baseBackoff,
+		maxBackoff:     maxBackoff,
+		publishTimeout: publishTimeout,
+		markTimeout:    markTimeout,
 	}
 }
 
@@ -109,11 +123,7 @@ func (p *Publisher) publishPendingBatch(ctx context.Context) {
 	defer cancel()
 
 	var events []models.OutboxEvent
-	err := resilience.Retry(fetchCtx, resilience.RetryConfig{
-		MaxAttempts:     3,
-		InitialInterval: 100 * time.Millisecond,
-		MaxInterval:     1 * time.Second,
-	}, func(rCtx context.Context) error {
+	err := resilience.Retry(fetchCtx, resilience.QuickRetryConfig(), func(rCtx context.Context) error {
 		var fetchErr error
 		events, fetchErr = p.outboxRepo.FetchPending(rCtx, p.batchSize, p.maxRetries)
 		return fetchErr
@@ -141,7 +151,7 @@ func (p *Publisher) publishPendingBatch(ctx context.Context) {
 // publishEvent publishes a single outbox event to Kafka and updates its status.
 // Returns false if the circuit breaker is open (signaling the batch loop to halt).
 func (p *Publisher) publishEvent(ctx context.Context, event models.OutboxEvent) bool {
-	pubCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	pubCtx, cancel := context.WithTimeout(ctx, p.publishTimeout)
 	defer cancel()
 
 	// Publish the raw JSON payload directly — protected by circuit breaker and retry.
@@ -187,13 +197,9 @@ func (p *Publisher) publishEvent(ctx context.Context, event models.OutboxEvent) 
 			)
 		}
 
-		markCtx, markCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		markCtx, markCancel := context.WithTimeout(context.Background(), p.markTimeout)
 		defer markCancel()
-		markErr := resilience.Retry(markCtx, resilience.RetryConfig{
-			MaxAttempts:     3,
-			InitialInterval: 50 * time.Millisecond,
-			MaxInterval:     500 * time.Millisecond,
-		}, func(rCtx context.Context) error {
+		markErr := resilience.Retry(markCtx, resilience.CommitRetryConfig(), func(rCtx context.Context) error {
 			return p.outboxRepo.MarkFailed(rCtx, event.ID, err.Error(), nextRetryAt)
 		})
 		if markErr != nil {
@@ -210,12 +216,9 @@ func (p *Publisher) publishEvent(ctx context.Context, event models.OutboxEvent) 
 	}
 
 	// Kafka confirmed the message — mark the outbox row as PUBLISHED.
-	markCtx, markCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	markCtx, markCancel := context.WithTimeout(context.Background(), p.markTimeout)
 	defer markCancel()
-	markErr := resilience.Retry(markCtx, resilience.RetryConfig{
-		MaxAttempts:     3,
-		InitialInterval: 50 * time.Millisecond,
-	}, func(rCtx context.Context) error {
+	markErr := resilience.Retry(markCtx, resilience.CommitRetryConfig(), func(rCtx context.Context) error {
 		return p.outboxRepo.MarkPublished(rCtx, event.ID)
 	})
 	if markErr != nil {
